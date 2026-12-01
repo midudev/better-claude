@@ -48,6 +48,19 @@ A new prompt cuts the narration short. It stays on in your next sessions until y
 - **Windows**: Settings → Time & language → Speech → Add voices.
 - **Linux**: `sudo apt install speech-dispatcher espeak-ng`; for natural voices, set speech-dispatcher up with RHVoice or Piper.
 
+### Edge's voices
+
+The neural voices Microsoft Edge reads pages aloud with (Dalia, Gonzalo, Aria...) are far more natural than most systems' own, free and with no key, but online. [edge-tts](https://github.com/rany2/edge-tts) says them, and its `edge-playback` can be the Speak command (see Settings), on macOS, Windows and Linux:
+
+1. Install it: `pipx install edge-tts`, 7.3.0 or later (an earlier one gets a 403 from the service). On macOS and Linux it plays through mpv: `brew install mpv`, `sudo apt install mpv`. On Windows it plays by itself.
+2. Set the Speak command to it, with the voice and the pace, `--text` last, so the narration follows it:
+
+   ```text
+   edge-playback --voice es-MX-DaliaNeural --rate=+30% --text
+   ```
+
+`edge-tts --list-voices` lists the voices. `edge-playback` reads neither the Voice nor the Speed setting, nor the narration's language: the voice in the command says every narration, so pick a multilingual one (`en-US-AvaMultilingualNeural`) if you narrate in several languages. When the service fails, Windows' own voice says the narration, and on macOS and Linux the engine's.
+
 ## Install
 
 ```text
