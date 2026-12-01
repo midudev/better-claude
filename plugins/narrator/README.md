@@ -48,6 +48,22 @@ A new prompt cuts the narration short. It stays on in your next sessions until y
 - **Windows**: Settings → Time & language → Speech → Add voices.
 - **Linux**: `sudo apt install speech-dispatcher espeak-ng`; for natural voices, set speech-dispatcher up with RHVoice or Piper.
 
+### Edge's voices
+
+[`edge/edge-say.mjs`](edge/edge-say.mjs) is a Speak command (see Settings) for Windows that says each narration with the neural voices Microsoft Edge reads pages aloud with (Dalia, Gonzalo, Aria...), far more natural than the system's: free, with no key, but online. It needs Node 22 or later and nothing else; it plays the audio with Windows' own MediaPlayer.
+
+1. Copy the `edge` folder somewhere a plugin update leaves alone:
+
+   ```powershell
+   Copy-Item -Recurse (Resolve-Path "$HOME\.claude\plugins\cache\better-claude\narrator\*\edge" | Select-Object -Last 1) "$HOME\.narrator-edge"
+   ```
+
+2. Set the Speak command to it: `node "C:\Users\you\.narrator-edge\edge-say.mjs"`.
+
+It speaks the narration's language with a voice of its own (`es`: es-MX-DaliaNeural, `en`: en-US-AriaNeural...), and any other language with a multilingual one. To pick one, set Voice to an Edge voice's name, as `es-CO-GonzaloNeural`; any other name is left aside. Speed is passed to the voice.
+
+The service is not a documented API: it asks for a token Microsoft changes from time to time. When it refuses one, `edge-say` fails and Windows' own voice says the narration until the token is updated in [`edge/sec-ms-gec.mjs`](edge/sec-ms-gec.mjs), a port of [rany2/edge-tts](https://github.com/rany2/edge-tts)' and, like it, under the LGPL v3 (`edge/COPYING.LESSER`); the rest of the plugin stays MIT.
+
 ## Install
 
 ```text
@@ -79,6 +95,7 @@ One hooks module ([`hooks/register.tsx`](hooks/register.tsx)): a `ui.render` hoo
 ```bash
 claude plugin validate .   # from this folder
 claude plugin test .       # runs hooks/register.test.tsx against the engine
+node --test "edge/test/*.test.js"   # edge-say, with no network
 ```
 
 MIT © Miguel Ángel Durán (midudev)
