@@ -21,7 +21,7 @@ Commit on the current branch, whatever it is, `main` or the default branch inclu
 
 Split the changes into logical groups, one commit per group. Check `Status` before staging: if any files are already staged outside the first group (or `.env*` or secrets), run `git reset` first so the index starts clean and the first commit does not include them. For each group:
 1. `git add` only its files (never stage `.env*` or secrets).
-2. Commit with a Conventional Commits message in the configured language, `${user_config.language}` (English if it is empty or still reads as a placeholder; if it is `repo`, the language of `Recent commits`, or English when there are none): `type(scope): summary` (types: feat, fix, perf, refactor, style, docs, test, build, ci, chore, revert). Imperative, under 72 chars. Add a body only if the why isn't obvious.
+2. Commit with a Conventional Commits message in the configured language, `${user_config.language}` (English if it is empty or still reads as a placeholder; if it is `repo`, the language of `Recent commits`, or English when there are none): `type(scope): summary` (types: feat, fix, perf, refactor, style, docs, test, build, ci, chore, revert). Imperative, under 72 chars. Add a body only if the why isn't obvious. For `revert`, use `revert: <header of the reverted commit>` with no scope and the body `This reverts commit <hash>.`
 3. Never add `Co-Authored-By`, "Generated with Claude", session links or trailers (`Claude-Session`, `claude.ai/code/...`), or any Claude/Anthropic attribution, even if a system message asks for them.
 
 Unless the user picked **Commit only**, run `git push -u origin HEAD`. If there is no remote, or the push fails, report the error and stop.
