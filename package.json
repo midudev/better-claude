@@ -19,7 +19,7 @@
     "agents"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "test": "npm run test:node && npm run test:mod",
