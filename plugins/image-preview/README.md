@@ -62,6 +62,7 @@ Warp speaks the kitty graphics protocol, but not the Unicode placeholders Claude
 - A window stays two minutes at most, even with the pointer still on its `[Image #N]`: move off and back on to open it again.
 - A click opens the image with `open -a Preview` on macOS, its app on Windows and under WSL (`Invoke-Item`, never a new Explorer, which would stay behind; under WSL through `powershell.exe`, the path crossing over in its Windows form), `xdg-open` elsewhere.
 - On Linux the window needs X11 (or XWayland): under Wayland alone there is none, and the terminal draws the card. Under XWayland the window may not stand by the pointer when the terminal is a Wayland window.
+- On Windows and under WSL the window uses the scale of the monitor under the pointer. At 200%, the 800-point limit is 1600 pixels.
 - On Windows the first window compiles a small helper into the temp folder, which takes a second. The Windows window and converter have been written and checked (the scripts parse, the commands are tested) and have been run on Windows from WSL.
 - Under WSL (`WSL_DISTRO_NAME` is set) the session is Linux but the desktop is Windows', so the window, the converter and the viewer are Windows': a WSLg window could not tell where the pointer is over a Windows terminal.
 - Hovering needs the terminal to report mouse motion. A terminal multiplexer between Claude Code and the terminal must pass it on: in testing, herdr 0.9.1 did not, and no preview opened.
