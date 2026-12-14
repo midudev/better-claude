@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, SessionContextUsage } from 'claude-code'
 
 const WINDOW = 200_000
-const BAND = { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
 
 const fill = (percent?: number): SessionContextUsage =>
   percent === undefined ? { window: WINDOW } : { window: WINDOW, tokens: (WINDOW * percent) / 100, percent }
@@ -124,4 +124,17 @@ test('yields the band to a survey', async ($, on) => {
   await startSession($)
   const ui = await band($, { hasSurvey: true })
   expect(await ui.find({ key: 'context-meter' })).toBeUndefined()
+})
+
+test('a headless session waits for a display before counting context', async ($, on) => {
+  const w = world(on, fill(), 35)
+  on('session.attach', ($, e) => ({ clientId: e.clientId }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
+  await measure($)
+  await w.clock.advance(60_000)
+  expect(w.live.counts).toBe(0)
+  await $.session.attach({ surface: 'desktop', clientId: 'desk' })
+  await w.clock.advance(2000)
+  expect(w.live.counts).toBe(1)
+  expect(await (await band($)).find({ type: 'Text', text: 'context ~35%' })).toBeDefined()
 })

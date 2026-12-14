@@ -1,6 +1,6 @@
 {
   "name": "after",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A real prompt queue for Claude Code: /after <task> runs it after the current task, without steering. See, reorder and remove queued tasks from a band and a live pane, in plain language.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",

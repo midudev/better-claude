@@ -32,7 +32,7 @@ While it is on, in the terminal it also drops the `(shift+tab to cycle)` hint af
 
 One hooks module ([`hooks/register.tsx`](hooks/register.tsx)):
 
-- `session.measure` hands it the rate-limit windows after each response (`five_hour`, `seven_day`); `$.session.usage()` gives the first reading at start.
+- `session.measure` hands it the rate-limit windows when they change (`five_hour`, `seven_day`). `$.session.usage()` gives the first reading at start.
 - The last reading is kept in `$.store` with the time it was taken, so a new session shows it before its first response, and every open session reads it back every 8 seconds: what one measures shows up in the others.
 - A `ui.render` hook on `SessionMode` draws the meter and, after it, what is beneath (the engine's mode labels, another plugin's switch such as Narrator's, which so stays last); `$.clock.every` redraws the countdown every 8 seconds and, in `rotate`, switches the window.
 - The room it has is the terminal's width (`e.viewport.columns`) less the footer's padding, the mode label and the hint, and less what is beneath; the meter takes the widest form that fits.

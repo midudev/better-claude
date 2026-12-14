@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { excerptOf, languageOf, tokenize } from './code'
+import { excerptOf, indexText, languageOf, tokenize } from './code'
 import { blocks, inline, items, wrap } from './markdown'
 import { lineOf, nameOf, pathOfSpan, pathsIn, resolve } from './paths'
 import { SHELL_HELPER_FILE, explorer } from './window'
@@ -41,14 +41,22 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app' }: {
     if (!kind) return { deny: `ENOENT: ${e.path}` }
     return { value: { kind, size: e.path === SOURCE ? CODE.length : 12 * 1024 * 1024, mtimeMs: 0, isLink: false } }
   })
-  on('fs.read', ($, e) => (e.path === SOURCE ? { value: CODE } : { deny: `ENOENT: ${e.path}` }))
-  // The window's program: it says `shown`, then `.` every tenth of a second till it is ended.
+  const reads: string[] = []
+  on('fs.read', ($, e) => {
+    reads.push(e.path)
+    return e.path === SOURCE ? { value: CODE } : { deny: `ENOENT: ${e.path}` }
+  })
+  // Pointer actions wait for background work. Signal when the stream opens so the
+  // test can leave the link without waiting for its own preview to end first.
+  let ready!: () => void
+  const shown = new Promise<void>(resolve => { ready = resolve })
   const windows: { env: Record<string, string>; isEnded: boolean }[] = []
   on('process.spawn', async function * ($, e) {
     const opened = { env: { ...e.env }, isEnded: false }
     windows.push(opened)
     try {
       yield { stream: 'stdout' as const, text: 'shown\n' }
+      ready()
       for (;;) {
         await clock.sleep(100)
         yield { stream: 'stdout' as const, text: '.\n' }
@@ -61,7 +69,7 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app' }: {
     const { Box } = $.ui.resolve(e)
     return <Box key="engine" />
   })
-  return { clock, runs, runEnvs, windows }
+  return { clock, runs, runEnvs, windows, reads, shown }
 }
 
 const startSession = ($: Engine) => $.session.start({ cwd: '/project/app', surface: 'terminal', isInteractive: true })
@@ -152,14 +160,14 @@ test('a path with a line names it; a file of code or text is known by its name, 
 
 test('a preview shows the first lines, or those around the one named, that one marked and the shared indent cut', () => {
   const ts = languageOf(SOURCE)!
-  expect(excerptOf(CODE, ts, undefined, 3)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
-  const around = excerptOf(CODE, ts, 5, 3)!
+  expect(excerptOf(indexText(CODE), ts, undefined, 3, true)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
+  const around = excerptOf(indexText(CODE), ts, 5, 3, true)!
   expect(around).toMatchObject({ first: 4, mark: 5, source: 'export async function start (port: number) {\n  const server = await run(port)\n  return server' })
-  expect(excerptOf('    a\n\tb\n      c', ts, undefined, 5)!.source).toBe('  a\nb\n    c')
+  expect(excerptOf(indexText('    a\n\tb\n      c'), ts, undefined, 5, true)!.source).toBe('  a\nb\n    c')
   // Past its end, the line names nothing; a file with a NUL, or none, shows no lines.
-  expect(excerptOf(CODE, ts, 99, 3)).toMatchObject({ first: 1, mark: 0 })
-  expect(excerptOf('G\u0000\u0000x', ts, undefined, 3)).toBeUndefined()
-  expect(excerptOf('\n  \n', ts, undefined, 3)).toBeUndefined()
+  expect(excerptOf(indexText(CODE), ts, 99, 3, true)).toMatchObject({ first: 1, mark: 0 })
+  expect(excerptOf(indexText('G\u0000\u0000x'), ts, undefined, 3, true)).toBeUndefined()
+  expect(excerptOf(indexText('\n  \n'), ts, undefined, 3, true)).toBeUndefined()
 })
 
 test('wraps as the engine does: a path that does not fit moves down; one longer than a row is cut after a folder', () => {
@@ -229,15 +237,15 @@ test('the pointer on a path opens its preview by the pointer; off it, the previe
   const w = world(on)
   await startSession($)
   const ui = await reply($, `Listo: ${VIDEO}`)
-  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
-  await w.clock.advance(100)
+  const entering = ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await Promise.race([w.shown, entering])
   expect(w.windows).toHaveLength(1)
   expect(w.windows[0]!.env).toMatchObject({ QUICK_PEEK_FILE: VIDEO })
   // A video is no code: no lines, its thumbnail shows.
   expect(w.windows[0]!.env.QUICK_PEEK_CODE).toBeUndefined()
   expect(w.windows[0]!.isEnded).toBe(false)
-  await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
-  await w.clock.advance(300)
+  const leaving = ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+  await Promise.all([entering, leaving, w.clock.advance(300)])
   expect(w.windows[0]!.isEnded).toBe(true)
 })
 
@@ -246,15 +254,15 @@ test('a file of code shows its lines in the window, around the line its path nam
   await startSession($)
   const ui = await reply($, 'El arranque está en `src/app.ts:5`.')
   expect(await ui.find({ key: 'path:0:0' })).toMatchObject({ props: { props: { label: 'src/app.ts:5', path: SOURCE, line: 5 } } })
-  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
-  await w.clock.advance(100)
+  const entering = ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await Promise.race([w.shown, entering])
   expect(w.windows).toHaveLength(1)
   const code = JSON.parse(w.windows[0]!.env.QUICK_PEEK_CODE!)
   expect(code).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 5 })
   expect(code.lines[4]).toEqual([['', '  '], ['k', 'const'], ['', ' server = '], ['k', 'await'], ['', ' '], ['f', 'run'], ['', '(port)']])
   expect(code.source).toBeUndefined()
-  await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
-  await w.clock.advance(300)
+  const leaving = ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+  await Promise.all([entering, leaving, w.clock.advance(300)])
   expect(w.windows[0]!.isEnded).toBe(true)
 })
 
@@ -322,4 +330,41 @@ test('under WSL a click asks Windows\' shell through powershell.exe, the path in
   const windows = 'C:\\Users\\ana\\videos\\borrador.mp4'
   expect(w.runs[at]).toEqual(['powershell.exe', ...explorer(windows, false).argv.slice(1)])
   expect(w.runEnvs[at]).toEqual({ QUICK_PEEK_PATH: windows, QUICK_PEEK_OPEN: '0', WSLENV: 'WT_SESSION:QUICK_PEEK_PATH:QUICK_PEEK_OPEN' })
+})
+
+test('two links to the same excerpt share a single file read', cards, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, 'See src/app.ts and `src/app.ts`.')
+  expect(await ui.find({ key: 'path:1:0' })).toBeDefined()
+  expect(w.reads).toEqual([SOURCE])
+})
+
+test('an excerpt near EOF keeps CRLF line numbers and counts the final unterminated line', () => {
+  const text = 'first\r\n'.repeat(10000) + 'second\r\nlast'
+  const ts = languageOf('a.ts')!
+  for (const ending of ['', '\r\n']) {
+    expect(excerptOf(indexText(text + ending), ts, 10002, 3, true)).toMatchObject({
+      count: 10002, first: 10000, mark: 10002, source: 'first\nsecond\nlast'
+    })
+  }
+})
+
+test('different lines of a file share one read and get distinct cards', cards, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, 'See src/app.ts:2 and `src/app.ts:6`.')
+  expect(await ui.find({ key: 'path:0:0' })).toMatchObject({ props: { props: { line: 2 } } })
+  expect(await ui.find({ key: 'path:1:0' })).toMatchObject({ props: { props: { line: 6 } } })
+  expect(w.reads).toEqual([SOURCE])
+})
+
+test('card excerpts across index boundaries leave highlighting to the terminal', () => {
+  const file = indexText(Array.from({ length: 1025 }, (_, i) => String(i + 1)).join('\r\n'))
+  for (const mark of [256, 257, 259, 514, 515, 1025]) {
+    const card = excerptOf(file, languageOf(SOURCE)!, mark, 8, false)!
+    expect(card.source.split('\n')[mark - card.first]).toBe(String(mark))
+    expect(card.lines).toBeUndefined()
+    expect(card.height).toBe(8)
+  }
 })

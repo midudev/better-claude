@@ -1,6 +1,6 @@
 {
   "name": "narrator",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Click ⏸︎ narrator off in the footer, or /narrator, and after each turn Claude tells you out loud what it did, in your language, with the best free voice your system has: Siri's on macOS, Narrator's on Windows, speech-dispatcher's on Linux.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",

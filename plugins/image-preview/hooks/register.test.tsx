@@ -70,11 +70,12 @@ function world (
     return { value: { exitCode: missing.includes(e.argv[0]!) ? 127 : 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('fs.exists', ($, e) => ({ value: posix(e.path) === `${temp}/-project-app/${session.id}/images` && session.id === 's-1' }))
-  on('fs.list', ($, e) => ({
-    value: posix(e.path) === `${folder}/images`
-      ? Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false }))
-      : []
-  }))
+  const listings: string[] = []
+  on('fs.list', ($, e) => {
+    listings.push(posix(e.path))
+    if (posix(e.path) !== `${folder}/images`) return { value: [] }
+    return { value: Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false })) }
+  })
   on('fs.stat', ($, e) => ({ value: { kind: 'file' as const, size: files[posix(e.path).split('/').pop()!] ?? 0, mtimeMs: 0, isLink: false } }))
   on('fs.read', ($, e) => ({ value: { base64: posix(e.path).endsWith('.png') ? PNG : bmp([[RED, RED], [BLUE, BLUE]]).toBase64() } }))
   on('prompt.submit', ($, e) => ({ text: e.text }))
@@ -109,7 +110,7 @@ function world (
     const denied = deny(e.source)
     return { value: denied === undefined ? {} : { deny: denied } }
   })
-  return { clock, runs, runEnvs, box, session, windows, blits }
+  return { clock, runs, runEnvs, box, session, windows, blits, listings }
 }
 
 type Drawn = RenderElement & { children?: Drawn[]; props?: { key?: string } }
@@ -130,7 +131,7 @@ function keyed (tree: RenderElement, key: string): Drawn | undefined {
 // The cards drawn in the terminal, not in a window of their own.
 const cells = { options: { window: false } }
 
-const BAND = { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
 const SCREEN = { columns: 120, rows: 40, isFullscreen: true }
 type Shown = { first: number; last: number; of: number } | null
 
@@ -213,6 +214,21 @@ test('a pasted image gets a chip above the prompt, its card shown while the poin
 
   await point(ui, 'chip:1', 'leave')
   expect(await ui.find({ key: 'image-1' })).toBeUndefined()
+})
+
+test('a batch shares directory work, but retries see images written later', cells, async ($, on) => {
+  const files: Record<string, number> = { '1.png': 10, '2.jpg': 20 }
+  const w = world(on, { draft: '[Image #1] [Image #2] [Image #3]', files })
+  await startSession($)
+  await w.clock.settle()
+  expect(w.listings).toEqual([`${FOLDER}/images`])
+  files['3.png'] = 30
+  await w.clock.advance(200)
+  expect(w.listings).toHaveLength(2)
+  expect(w.runs.filter(argv => argv[0] === 'mkdir')).toHaveLength(1)
+  expect(w.runs.filter(argv => argv[0] === 'sips').map(argv => argv[6]).sort()).toEqual(
+    ['1.png', '2.jpg', '3.png'].map(file => `${FOLDER}/images/${file}`)
+  )
 })
 
 test('an image pasted while the session runs shows within half a second', cells, async ($, on) => {
@@ -724,4 +740,13 @@ test('under WSL a click opens the image in Windows\' viewer, through powershell.
   expect(at).toBeGreaterThanOrEqual(0)
   expect(w.runEnvs[at]).toEqual({ IMAGE_PREVIEW_FILE: `${FOLDER}/images/1.png`, WSLENV: 'WT_SESSION:IMAGE_PREVIEW_FILE/p' })
   expect(w.runs.some(argv => argv[0] === 'xdg-open')).toBe(false)
+})
+
+test('32-bit BGRA retains partial alpha and treats a wholly unused alpha channel as opaque', () => {
+  const bytes = bmp([[RED, BLUE]])
+  new DataView(bytes.buffer).setUint16(28, 32, true)
+  bytes.set([0, 0, 255, 0, 255, 0, 0, 128], 54)
+  expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 0, 0, 0, 255, 128])
+  bytes[61] = 0
+  expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 255, 0, 0, 255, 255])
 })

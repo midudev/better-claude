@@ -135,19 +135,22 @@ async function begin ($: EngineInterface) {
     $.store.get('at'),
     $.session.usage()
   ])
-  if (Array.isArray(saved)) {
+  const fresh = windowsOf(usage.rateLimits)
+  if (fresh.length === 0 && Array.isArray(saved)) {
     reading = saved as Limit[]
     await update($, limits, () => saved as Limit[])
   }
   seenAt = Number(storedAt) || 0
 
-  await remember($, windowsOf(usage.rateLimits))
+  await remember($, fresh)
 
   if (isInteractive) {
     // Another session's reading shows up within TICK_MS of being stored.
     tickTimer = $.clock.every(TICK_MS, () => {
       void syncFromStore($).catch(() => {}) // a failed read keeps the reading on screen
-      if (reading.length > 0) void update($, tick, n => n + 1)
+      // At the default cadence rotation already redraws the countdown.
+      if (isRotating && rotateMs === TICK_MS && reading.length >= 2) return
+      if (reading.some(limit => limit.resetsAt !== undefined)) void update($, tick, n => n + 1)
     })
     if (isRotating) {
       rotateTimer = $.clock.every(rotateMs, () => {
@@ -160,7 +163,7 @@ async function begin ($: EngineInterface) {
 /** The windows to draw: all of them, the one the rotation is on, or the one chosen. With fewer than two readings, whatever there is. */
 function visible (all: Limit[], display: string, index: number): Limit[] {
   if (display === 'both' || all.length < 2) return all
-  if (display === 'rotate') return [all[index % all.length]]
+  if (display === 'rotate') return [all[index % all.length]!]
   return all.filter(limit => limit.kind === WINDOW_OF[display])
 }
 
@@ -169,6 +172,7 @@ export const register: Register = (on, options) => {
   reading = []
   lastHint = ''
   lastTidied = ''
+  hintWidth = 0
   const hideCycleHint = options.hideCycleHint !== false
   const hideInterruptHint = options.hideInterruptHint !== false
   const rotateSeconds = Number(options.rotateSeconds)
@@ -208,7 +212,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
-    await remember($, windowsOf(e.rateLimits))
+    // A cost or context update can carry old limits from before another session's reading.
+    if (e.changed.includes('rateLimits')) await remember($, windowsOf(e.rateLimits))
     return next(e)
   })
 
@@ -218,14 +223,19 @@ export const register: Register = (on, options) => {
   // The desktop app shows the subscription usage itself, so there the footer stays as it is.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const stored = await read($, limits)
+    const [stored, beneath] = await Promise.all([read($, limits), next(e)])
     const all = stored.length > 0 ? stored : reading
-    if (all.length === 0) return next(e)
-    const index = display === 'rotate' && all.length >= 2 ? await read($, view) : 0
+    if (all.length === 0) return beneath
+    const rotating = display === 'rotate' && all.length >= 2
+    const index = rotating ? await read($, view) : 0
     const shown = visible(all, display, index)
-    if (shown.length === 0) return next(e)
-    // Subscribes this drawing to the countdown tick alongside reading the clock and beneath node
-    const [, now, beneath] = await Promise.all([read($, tick), $.clock.now(), next(e)])
+    if (shown.length === 0) return beneath
+    // Rotation at the default cadence already redraws the countdown. A reading
+    // without a reset time needs neither a clock nor a tick subscription.
+    const countdown = shown.some(limit => limit.resetsAt !== undefined)
+    const [now] = countdown
+      ? await Promise.all([$.clock.now(), rotating && rotateMs === TICK_MS ? undefined : read($, tick)])
+      : [0]
     const hasBeneath = e.props.modes.length > 0 || !isBlank(beneath)
 
     const windows = shown.map(limit => {
@@ -280,13 +290,13 @@ export const register: Register = (on, options) => {
     if (e.props.hint !== lastHint) {
       lastHint = e.props.hint
       lastTidied = tidy(e.props.hint)
+      const width = widthOf(lastTidied)
+      if (width !== hintWidth) {
+        hintWidth = width
+        $.ui.invalidate('ui.render')
+      }
     }
     const hint = lastTidied
-    const width = widthOf(hint)
-    if (width !== hintWidth) {
-      hintWidth = width
-      $.ui.invalidate('ui.render')
-    }
     return hint === e.props.hint ? next(e) : next({ ...e, props: { ...e.props, hint } })
   })
 }

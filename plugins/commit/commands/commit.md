@@ -5,9 +5,8 @@ allowed-tools: Bash(git *), AskUserQuestion
 ---
 
 Current state:
-- Branch: !`git branch --show-current`
-- Status: !`git status --short`
-- Diff: !`git diff HEAD 2>/dev/null || git diff --cached`
+- Status (branch on the first line): !`git status --short --branch --no-ahead-behind`
+- Diff: !`git diff -U1 HEAD 2>/dev/null || git diff --cached -U1`
 - Recent commits: !`git log --oneline -10 2>/dev/null || true`
 
 First, ask with AskUserQuestion (one question, header "Commit", single select) what to do with these changes, these three options in this order:

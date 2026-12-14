@@ -16,7 +16,7 @@ export type Language = { name: string; grammar: Grammar }
  * What a preview shows of a file: its language and how many lines it has; the lines from `first`,
  * as written (`source`) and as tokens; `mark`, the line the path names, 0 for none.
  */
-export type Excerpt = { language: string; count: number; first: number; mark: number; source: string; lines: Token[][] }
+export type Excerpt = { language: string; count: number; first: number; mark: number; source: string; height: number; lines?: Token[][] }
 
 // The most lines shown before the one a path names (a third of the rows, at most), a tab's
 // columns, and the longest line kept.
@@ -133,20 +133,32 @@ export function tokenize (source: string, grammar: Grammar): Token[][] {
   return lines
 }
 
-/**
- * The `rows` lines a preview shows of `text`: the first ones, or from a few before `line` when it
- * names one in the file, that one marked. Tabs are spaces, the indent they all share is cut, a
- * long line is cut. None for a file with no text, or with what text never holds (a NUL).
- */
-export function excerptOf (text: string, language: Language, line: number | undefined, rows: number): Excerpt | undefined {
+// A reply can name many lines of a file. Count once and keep a sparse index for that reply.
+const STRIDE = 256
+export function indexText (text: string) {
   if (text.trim() === '' || text.includes('\u0000') || (text.slice(0, 4096).match(/�/g)?.length ?? 0) > 8) return undefined
-  const all = text.split(/\r?\n/)
-  if (all.length > 1 && all.at(-1) === '') all.pop()
-  const mark = line !== undefined && line >= 1 && line <= all.length ? line : 0
-  const first = mark > 0 ? Math.max(1, Math.min(mark - Math.min(CONTEXT, Math.floor(rows / 3)), all.length - rows + 1)) : 1
-  const shown = all.slice(first - 1, first - 1 + rows).map(row => row.replaceAll('\t', TAB).trimEnd())
+  const offsets = [0]
+  let count = 0
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
+    if (++count % STRIDE === 0) offsets.push(i + 1)
+  }
+  if (!text.endsWith('\n')) count++
+  return { text, count, offsets }
+}
+
+/** The lines around the one named, with tabs expanded and shared indent cut.
+ * Only the external window needs tokens. Terminal cards use the engine's highlighter. */
+export function excerptOf (file: ReturnType<typeof indexText>, language: Language, line: number | undefined, rows: number, tokens: boolean): Excerpt | undefined {
+  if (!file) return undefined
+  const { text, count, offsets } = file
+  const mark = line !== undefined && line >= 1 && line <= count ? line : 0
+  const first = mark > 0 ? Math.max(1, Math.min(mark - Math.min(CONTEXT, Math.floor(rows / 3)), count - rows + 1)) : 1
+  const block = Math.floor((first - 1) / STRIDE)
+  let start = offsets[block]!
+  for (let i = block * STRIDE + 1; i < first; i++) start = text.indexOf('\n', start) + 1
+  const shown = text.slice(start).split(/\r?\n/, Math.min(rows, count - first + 1)).map(row => row.replaceAll('\t', TAB).trimEnd())
   while (shown.length > 1 && shown.at(-1) === '' && first + shown.length - 1 !== mark) shown.pop()
   const indent = Math.min(...shown.filter(row => row !== '').map(row => row.length - row.trimStart().length))
   const source = shown.map(row => row.slice(indent).slice(0, LINE_CHARS)).join('\n')
-  return { language: language.name, count: all.length, first, mark, source, lines: tokenize(source, language.grammar) }
+  return { language: language.name, count, first, mark, source, height: shown.length, ...(tokens && { lines: tokenize(source, language.grammar) }) }
 }

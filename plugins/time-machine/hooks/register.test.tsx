@@ -87,7 +87,10 @@ function world (on: On, { inRepo = true } = {}) {
     // check-ignore answers 1 when nothing is ignored
     if (verb === 'check-ignore') return disk.ignored.length ? ok(disk.ignored.map(path => `${path}\0`).join('')) : { value: { ...ok().value, exitCode: 1 } }
     if (verb === 'ls-files' && rest.includes('--others')) return ok(disk.ignored.map(path => `${path}\0`).join(''))
-    if (verb === 'rev-parse') return ok(rest.includes('--show-toplevel') ? '/repo\n' : rest.includes('--absolute-git-dir') ? '/repo/.git\n' : `${disk.head}\n`)
+    if (verb === 'rev-parse') {
+      const paths = rest.filter(flag => flag === '--show-toplevel' || flag === '--absolute-git-dir')
+      return ok(paths.length ? paths.map(flag => flag === '--show-toplevel' ? '/repo\n' : '/repo/.git\n').join('') : `${disk.head}\n`)
+    }
     if (verb === 'write-tree') return ok(`${disk.tree}\n`)
     if (verb === 'commit-tree') return ok(`c${++disk.commits}\n`)
     if (verb === 'diff' && rest.includes('--name-only')) {
@@ -623,6 +626,8 @@ test('old sessions leave the store with their snapshots; a state whose commit is
   const w = world(on)
   const day = 24 * 60 * 60 * 1000
   w.store['session:old'] = { at: 1_000 - 8 * day, states: [], cursor: null }
+  for (let i = 0; i < 10; i++) w.store[`session:old-${i}`] = { at: 1_000 - 8 * day }
+  w.store['other:key'] = { at: 1_000 - 8 * day }
   w.store['session:recent'] = { at: 1_000 - day, states: [], cursor: null }
   w.store['session:s1'] = {
     at: 1_000,
@@ -634,7 +639,7 @@ test('old sessions leave the store with their snapshots; a state whose commit is
   }
   await startSession($)
   await timeline($, '99')   // waits for the chain
-  expect(Object.keys(w.store).sort()).toEqual(['session:recent', 'session:s1'])
+  expect(Object.keys(w.store).sort()).toEqual(['other:key', 'session:recent', 'session:s1'])
   expect(saved(w.store).states.map(s => [s.id, s.parent])).toEqual([[2, null]])
 })
 
@@ -682,13 +687,14 @@ test('the indexes of sessions that crashed go; this session\'s own and the recen
   w.disk.gitFiles = [
     { name: 'time-machine-s1.index', mtimeMs: 1_000 - 30 * day },         // this session's
     { name: 'time-machine-crashed.index', mtimeMs: 1_000 - 8 * day },     // ended without saying
+    { name: 'time-machine-older.index', mtimeMs: 1_000 - 9 * day },
     { name: 'time-machine-other.index', mtimeMs: 1_000 - day },           // another session, maybe running
     { name: 'index', mtimeMs: 0 }                                         // the repository's own
   ]
   await startSession($)
   await timeline($, '99')   // waits for the chain
-  expect(w.other.filter(argv => argv[0] === 'rm').map(argv => argv[2]).sort()).toEqual([
-    '/repo/.git/time-machine-crashed.index'
+  expect(w.other.filter(argv => argv[0] === 'rm')).toEqual([
+    ['rm', '-f', '/repo/.git/time-machine-crashed.index', '/repo/.git/time-machine-older.index']
   ])
 })
 

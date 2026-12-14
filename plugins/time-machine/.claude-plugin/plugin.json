@@ -1,6 +1,6 @@
 {
   "name": "time-machine",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Every turn that changes files is a git snapshot off your history: /timeline shows them and puts the working tree back as it was before any turn, Bash changes included. Undoable.",
   "author": {
     "name": "DiegoMarty",

@@ -1,17 +1,22 @@
 /** @typedef {import('../types').State} State */
 
-/** The ids from `cursor` back to the start: the states the files are made of now. @param {State[]} states @param {number | null} cursor */
-export function lineOf (states, cursor) {
+/** The ids from `cursor` back to the start: the states the files are made of now.
+ * @param {State[]} states
+ * @param {number | null} cursor
+ * @param {Map<number, State>} [byId] The pane already indexes the same states.
+ */
+export function lineOf (states, cursor, byId) {
   /** @type {Set<number>} */
   const line = new Set()
   if (cursor === null) return line
-  /** @type {Map<number, number | null>} */
-  const parentOf = new Map()
-  for (const state of states) parentOf.set(state.id, state.parent)
+  if (!byId) {
+    byId = new Map()
+    for (const state of states) byId.set(state.id, state)
+  }
   let id = cursor
   while (id !== null && !line.has(id)) {
     line.add(id)
-    id = parentOf.get(id) ?? null
+    id = byId.get(id)?.parent ?? null
   }
   return line
 }

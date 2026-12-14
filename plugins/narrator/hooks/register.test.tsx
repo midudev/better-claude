@@ -69,7 +69,7 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
   on('ui.render', ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     if ('hint' in e.props) return <Text>{e.props.hint}</Text>
-    return e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
+    return 'modes' in e.props && e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
   })
   on('ui.toast', ($, e) => {
     toasts.push(e.text)

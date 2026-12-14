@@ -55,7 +55,12 @@ const CHECK_MS = 100
 const CHECK_TRIES = 20
 
 /** The ids of the `[Image #N]` placeholders in a text, each once, in order. */
-export const idsIn = (text: string) => [...new Set([...text.matchAll(TOKEN)].map(match => Number(match[1])))]
+export function idsIn (text: string) {
+  if (!text.includes('[Image #')) return []
+  const ids = new Set<number>()
+  for (const match of text.matchAll(TOKEN)) ids.add(Number(match[1]))
+  return [...ids]
+}
 
 const sameIds = (a: readonly number[], b: readonly number[] = []) => a.length === b.length && a.every((id, i) => id === b[i])
 
@@ -74,7 +79,8 @@ let isChecking = false
 let canWindow = false
 let sessionId: string | undefined
 let folder: string | undefined
-let madeFolder: string | undefined
+let listing: Promise<Map<string, string>> | undefined
+let making: { path: string; done: Promise<void> } | undefined
 // Claude Code's temp folder for every session of this user.
 let temp: string | undefined
 type Platform = 'macos' | 'linux' | 'windows' | 'other'
@@ -93,7 +99,7 @@ let windowing: Platform | undefined
 let window: { id: number; isOpen: boolean } | undefined
 // The pictures read, shrunk, by id; the cells drawn of them, by id and size.
 const thumbs = new Map<number, Pixels>()
-const loading = new Set<number>()
+let loading = new Set<number>()
 const failed = new Set<number>()
 const cells = new Map<string, string>()
 // The PNG bytes, base64, sent to a terminal that is not known to read files, by id.
@@ -162,8 +168,10 @@ async function follow ($: Engine) {
     moves++
   }
   sessionId = id
+  loading = new Set()
   folder = undefined
-  madeFolder = undefined
+  listing = undefined
+  making = undefined
   thumbs.clear()
   failed.clear()
   cells.clear()
@@ -193,26 +201,47 @@ async function tempFolder ($: Engine) {
  */
 async function sessionFolder ($: Engine) {
   if (folder) return folder
-  const id = await $.session.id()
-  const root = (temp ??= await tempFolder($))
-  const names = new Set([await $.session.root(), await $.session.cwd()].map(path => path.replace(/[^a-zA-Z0-9]/g, '-')))
+  const [id, root, project, cwd] = await Promise.all([$.session.id(), temp ?? tempFolder($), $.session.root(), $.session.cwd()])
+  temp = root
+  const names = new Set([project, cwd].map(path => path.replace(/[^a-zA-Z0-9]/g, '-')))
   for (const name of names) {
-    if (await $.fs.exists(`${root}/${name}/${id}/images`)) return (folder = `${root}/${name}/${id}`)
+    if (await $.fs.exists(`${root}/${name}/${id}/images`)) return remember(name)
   }
   // A project path too long for a folder name gets a hash after it: look for the session instead.
   for (const entry of await $.fs.list(root).catch(() => [])) {
     if (entry.kind === 'dir' && (await $.fs.exists(`${root}/${entry.name}/${id}/images`))) {
-      return (folder = `${root}/${entry.name}/${id}`)
+      return remember(entry.name)
     }
   }
   return undefined
+
+  function remember (name: string) {
+    const path = `${root}/${name}/${id}`
+    if (sessionId === id) folder = path
+    return path
+  }
 }
 
-async function fileOf ($: Engine, id: number) {
+async function imageFiles ($: Engine) {
+  const files = new Map<string, string>()
   const found = await sessionFolder($)
-  if (!found) return undefined
-  const name = (await $.fs.list(`${found}/images`).catch(() => [])).find(entry => entry.name.startsWith(`${id}.`))?.name
-  return name && /^\d+\.[a-z]+$/.test(name) ? `${found}/images/${name}` : undefined
+  if (found) {
+    for (const { name } of await $.fs.list(`${found}/images`).catch(() => [])) {
+      const id = /^(\d+)\.[a-z]+$/.exec(name)?.[1]
+      if (id && !files.has(id)) files.set(id, `${found}/images/${name}`)
+    }
+  }
+  return files
+}
+
+// Pasted together, the images share one directory lookup. A retry must see newly written files.
+async function fileOf ($: Engine, id: number) {
+  const pending = listing ??= imageFiles($)
+  try {
+    return (await pending).get(String(id))
+  } finally {
+    if (listing === pending) listing = undefined
+  }
 }
 
 /** Runs the first converter that works here, and remembers it. */
@@ -244,11 +273,19 @@ function shrink (tool: Tool, file: string, out: string, format: 'bmp' | 'png', s
 }
 
 /** Makes the mod's cache folder. */
-async function makeFolder ($: Engine, path: string) {
-  if (madeFolder === path) return
+async function createFolder ($: Engine, path: string) {
   if ((await platformOf($)) !== 'windows') await $.process.run(['mkdir', '-p', path])
   else await $.process.run(powershell('New-Item -ItemType Directory -Force -Path $env:IMAGE_PREVIEW_OUT | Out-Null'), { env: { IMAGE_PREVIEW_OUT: path } })
-  madeFolder = path
+}
+
+function makeFolder ($: Engine, path: string) {
+  if (making?.path === path) return making.done
+  const done = createFolder($, path).catch(error => {
+    if (making?.done === done) making = undefined
+    throw error
+  })
+  making = { path, done }
+  return done
 }
 
 async function decode ($: Engine, file: string, out: string): Promise<Pixels> {
@@ -274,7 +311,7 @@ async function viewOf ($: Engine, file: string, out: string) {
 /** Reads image `id` once: its file, then its pixels, shrunk; the drawings that wait on it redraw. */
 async function load ($: Engine, id: number) {
   if (thumbs.has(id) || loading.has(id) || failed.has(id)) return
-  const loadingIn = sessionId
+  const loadingIn = loading
   loading.add(id)
   let picture: Picture
   try {
@@ -282,33 +319,36 @@ async function load ($: Engine, id: number) {
     let file = await fileOf($, id)
     for (let tries = 0; !file && tries < WAIT_TRIES; tries++) {
       await $.clock.sleep(WAIT_MS)
+      if (loading !== loadingIn) return
       file = await fileOf($, id)
     }
+    if (loading !== loadingIn) return
     if (!file) throw new Error(NOT_STORED)
 
     const cache = `${await sessionFolder($)}/image-preview`
     await makeFolder($, cache)
     const pixels = await decode($, file, `${cache}/${id}.bmp`)
+    if (loading !== loadingIn) return
     let png: string | undefined
     if (graphics === 'file') png = await pngOf($, file, `${cache}/${id}.png`)
     if (graphics === 'bytes') {
       const view = await viewOf($, file, `${cache}/${id}.view.png`)
-      if (view) {
+      if (view && loading === loadingIn) {
         views.set(id, view)
         png = `${cache}/${id}.view.png`
       }
     }
     const { size } = await $.fs.stat(file)
-    if (sessionId === loadingIn) thumbs.set(id, pixels)
+    if (loading === loadingIn) thumbs.set(id, pixels)
     const format = file.slice(file.lastIndexOf('.') + 1)
     picture = { file, format, bytes: size, width: pixels.width, height: pixels.height, ...(png && { png }) }
   } catch (error) {
-    if (sessionId === loadingIn) failed.add(id)
+    if (loading === loadingIn) failed.add(id)
     picture = { error: error instanceof Error ? error.message : String(error) }
   } finally {
-    loading.delete(id)
+    loadingIn.delete(id)
   }
-  if (sessionId !== loadingIn) return
+  if (loading !== loadingIn) return
   // Read in the background: a module unloaded meanwhile has no state to write to.
   await update($, pictures, all => ({ ...all, [id]: picture })).catch(() => undefined)
 }
@@ -425,6 +465,8 @@ function card ({ Box, Image, Raster, Text }: Ui, all: Record<string, Picture>, i
   let painted = cells.get(key)
   if (!source && painted === undefined) {
     painted = toCells(thumbs.get(id)!, columns, rows)
+    // A resize produces a new raster. Keep recent sizes without retaining every drag step.
+    if (cells.size >= 32) cells.delete(cells.keys().next().value!)
     cells.set(key, painted)
   }
   const caption = `${label} ${picture.format.toUpperCase()} · ${sizeOf(picture.bytes)}`
@@ -796,7 +838,7 @@ export const register: Register = (on, options) => {
     // The rows the engine lists the images in take the pointer but not a click, which stays the
     // engine's: a click opens an image from its `[Image #N]` in the prompt's first line, where the
     // place of each can be told (before the line wraps, after text one cell a character).
-    const line = e.props.text.split('\n')[0]!
+    const line = e.props.text.split('\n', 1)[0]!
     const width = (e.viewport?.columns ?? 80) - 1
     const placed = new Set<number>()
     for (const match of line.matchAll(TOKEN)) {

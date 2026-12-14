@@ -29,7 +29,7 @@ function world (on: On, rateLimits: SessionRateLimit[] = LIMITS) {
   on('ui.render', ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     if ('hint' in e.props) return <Text>{e.props.hint}</Text>
-    return e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
+    return 'modes' in e.props && e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
   })
   // The conversation a /clear starts holds none of the last one's values, until the mod writes them again.
   let isCleared = false
@@ -87,6 +87,32 @@ test('takes turns with the weekly window', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: ' ↻ 3d 4h' })).toBeDefined()
 })
 
+test('the default rotation redraws the countdown without subscribing to a second tick', async ($, on) => {
+  const w = world(on)
+  let ticks = 0
+  on('state.get', { plugin: 'sub-meter', key: 'tick' }, ($, e, next) => {
+    ticks++
+    return next(e)
+  })
+  await startSession($)
+  const ui = await footer($)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 10m' })).toBeDefined()
+  await w.clock.advance(32_000)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 9m' })).toBeDefined()
+  expect(ticks).toBe(0)
+})
+
+test('a single window starts counting down when a reset time arrives', async ($, on) => {
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58 }])
+  await startSession($)
+  const ui = await footer($)
+  expect(await ui.find({ type: 'Text', text: /↻/ })).toBeUndefined()
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [LIMITS[0]!], changed: ['rateLimits'] })
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 10m' })).toBeDefined()
+  await w.clock.advance(32_000)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 9m' })).toBeDefined()
+})
+
 test('takes turns as often as rotateSeconds says', { options: { rotateSeconds: 30 } }, async ($, on) => {
   const w = world(on)
   await startSession($)
@@ -126,7 +152,7 @@ test('week keeps only the weekly window', { options: { display: 'week' } }, asyn
 })
 
 test('a chosen window the subscription does not report falls back to the one there is', { options: { display: 'session' } }, async ($, on) => {
-  world(on, [LIMITS[1]])
+  world(on, [LIMITS[1]!])
   await startSession($)
   expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
 })
@@ -199,7 +225,7 @@ test("keeps the engine's mode labels after the meter", async ($, on) => {
   await startSession($)
   const ui = await footer($, ['focus'])
   const row = await ui.drawn()
-  expect(row.children?.at(-1)).toMatchObject({ props: { key: 'engine' } })
+  expect('children' in row && row.children?.at(-1)).toMatchObject({ props: { key: 'engine' } })
   expect((await ui.findAll({ type: 'Text' })).map(text => text.text)).toEqual(['5h', ' ━━━━━━', '────', ' 58%', ' ↻ 2h 10m', ' · '])
 })
 
@@ -341,4 +367,16 @@ test('on the desktop the hint line stays as it is', async ($, on) => {
   world(on)
   const ui = await $.ui.mount({ plugin: 'sub-meter', surface: 'desktop', component: 'PromptHint', props: { isDraft: false, isWorking: true, hint: 'esc to interrupt' } })
   expect(await ui.find({ type: 'Text', text: 'esc to interrupt' })).toBeDefined()
+})
+
+test('a context-only measurement leaves the newer subscription reading in the store', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  w.store.limits = [{ ...LIMITS[0], percentUsed: 91 }]
+  w.store.at = NOW + 1000
+  await w.clock.advance(2000)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: LIMITS, changed: ['context'] })
+  expect(w.store.at).toBe(NOW + 1000)
+  await w.clock.advance(6000)
+  expect(await (await footer($)).find({ type: 'Text', text: ' 91%' })).toBeDefined()
 })

@@ -18,6 +18,6 @@ export const register: Register = on => {
 
   // Every model request of a marked turn asks for max effort, when the model takes an effort at all.
   on('turn.step', async function* ($, e, next) {
-    return yield* next(hardTurn && e.effort !== undefined ? { ...e, effort: 'max' } : e)
+    return yield* next(hardTurn && e.effort !== undefined && e.effort !== 'max' ? { ...e, effort: 'max' } : e)
   })
 }

@@ -49,14 +49,15 @@ const PREVIEW = 'Hello! This is a voice preview for Narrator.'
 // The tool inputs that say best what a call did, in order of preference.
 const DETAILS = ['description', 'file_path', 'notebook_path', 'path', 'pattern', 'url', 'query', 'skill', 'command', 'prompt']
 const LANGUAGE_CODE = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i
-const DISPLAY_NAMES = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' })
+let displayNames: Intl.DisplayNames | undefined
 // What /recap prints when it wrote no recap: nothing to say out loud.
 const NO_RECAP = /^(Nothing to recap yet\b|Recap cancelled\.|Couldn't generate a recap\.|\/recap only runs\b|API Error:)/
 
 /** The English name of a language code, or undefined where the runtime's language data does not know it. */
 function languageName (code: string) {
   try {
-    return DISPLAY_NAMES.of(code)
+    displayNames ??= new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' })
+    return displayNames.of(code)
   } catch {
     return undefined
   }
@@ -128,8 +129,11 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 /** One tool call as a line the narrator reads: its tool, then the input that says most. */
 function describe (e: object) {
   const input = e as Record<string, unknown>
-  const detail = DETAILS.map(key => input[key]).find(value => typeof value === 'string' && value.trim() !== '')
-  return detail === undefined ? String(input.tool) : `${String(input.tool)}: ${cut(String(detail).replace(/\s+/g, ' '), 200)}`
+  for (const key of DETAILS) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) return `${String(input.tool)}: ${cut(value.replace(/\s+/g, ' '), 200)}`
+  }
+  return String(input.tool)
 }
 
 /** What the narrator is told about the turn, and Claude's closing question, which is read after it as it is. */
@@ -332,6 +336,11 @@ async function play ($: EngineInterface, narration: Narration, command: Command)
   let failure = ''
   try {
     for await (const { text } of $.process.spawn(command)) {
+      // Heartbeats keep the pipe alive. They carry no changes to voice or queue position.
+      if ((text === '.\n' || text === '.\r\n') && (!said || said.endsWith('\n'))) {
+        if (!narration.isActive) break
+        continue
+      }
       said = (said + text.replace(/^\.\r?$/gm, '')).slice(-4000)
       if (!narration.isActive) break
       await follow($, narration, said)
@@ -596,6 +605,14 @@ export const register: Register = (on, options) => {
     command: String(options.command ?? '').trim()
   }
 
+  // The switch has just four variants. Measure their labels once, including the language.
+  const tag = settings.language ? `${SEPARATOR}${settings.language.toUpperCase()}` : ''
+  const variants = [SWITCH_ON, SWITCH_OFF, SWITCH_SKIP, SWITCH_STOP].map(({ icon, words, color }) => {
+    const names = [...words.map(word => `${icon} ${word}${tag}`), `${icon} ${words.at(-1)}`]
+    return { icon, color, labels: names.map(text => ({ text, width: widthOf(text) })) }
+  })
+  const [onLabel, offLabel, skipLabel, stopLabel] = variants
+
   on('session.start', async ($, e, next) => {
     // A session nobody is at (`claude -p`: a script, a bot that runs Claude Code) is not narrated.
     isInteractive = e.isInteractive
@@ -668,8 +685,10 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     // Kept on or off, so `/narrator read` can read it whenever it is asked.
-    if (e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) lastAnswer = { answer: e.answer, request }
-    if (isInteractive && isNarratorEnabled && e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) void narrate($, e.answer)
+    if (e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) {
+      lastAnswer = { answer: e.answer, request }
+      if (isInteractive && isNarratorEnabled) void narrate($, e.answer)
+    }
     return result
   })
 
@@ -689,19 +708,15 @@ export const register: Register = (on, options) => {
   // Where the row is short it gives up "on" or "off", then the language, then "narrator" (or
   // "narrating"): its sign and color still tell.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
-    const [isEnabled, speaking] = await Promise.all([read($, enabled), read($, speech)])
+    const [isEnabled, speaking, beneath] = await Promise.all([read($, enabled), read($, speech), next(e)])
     const step = speaking ? await read($, sweepStep) : 0
-    // Beneath: the engine's mode labels, or another plugin's drawing there.
-    const beneath = await next(e)
     const hasBeneath = e.props.modes.length > 0 || !isBlank(beneath)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const { icon, words, color } = speaking ? (speaking.waiting > 0 ? SWITCH_SKIP : SWITCH_STOP) : isEnabled ? SWITCH_ON : SWITCH_OFF
+    const { icon, labels, color } = (speaking ? (speaking.waiting > 0 ? skipLabel : stopLabel) : isEnabled ? onLabel : offLabel)!
     const room = roomOf(e) -
       (hasBeneath ? widthOfNode(beneath, e.props.modes) + SEPARATOR.length : 0) -
       (holdsPlugin(beneath) ? 0 : AROUND)
-    const tag = settings.language ? `${SEPARATOR}${settings.language.toUpperCase()}` : ''
-    const labels = [...words.map(word => `${icon} ${word}${tag}`), `${icon} ${words.at(-1)}`]
-    const label = labels.find(text => widthOf(text) <= room) ?? icon
+    const label = labels.find(option => option.width <= room)?.text ?? icon
     const [before, under, after] = speaking ? sweptAt(label, step) : [label, '', '']
 
     return (

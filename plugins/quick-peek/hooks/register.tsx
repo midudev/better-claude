@@ -1,6 +1,6 @@
 import type { Elements, EngineInterface, EventOf, FsStat, Register, RenderElement } from 'claude-code'
 
-import { excerptOf, languageOf } from './code'
+import { excerptOf, indexText, languageOf } from './code'
 import type { Excerpt } from './code'
 import { blocks, inline, items, markerOf, widthOf, wrap } from './markdown'
 import type { Item, Row, Run } from './markdown'
@@ -78,22 +78,29 @@ async function statOf ($: Engine, path: string) {
   const known = stats.get(path)
   if (known && now - known.at < (known.stat ? FOUND_MS : MISSING_MS)) return known.stat
   const stat = await $.fs.stat(path).catch(() => null)
+  if (stats.size >= PLANS * 4 && !stats.has(path)) stats.delete(stats.keys().next().value!)
   stats.set(path, { stat: stat && stat.kind !== 'other' ? stat : null, at: now })
   return stats.get(path)!.stat
 }
 
-/**
- * The `rows` lines a preview shows of the file at `path`, around `line` when it names one: null
- * for a file that is no code nor text, too large, or holds none. Read again once the file changes.
- */
-async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, rows: number) {
+type Reads = Map<string, Promise<ReturnType<typeof indexText>>>
+/** The lines around a link. Cards in a reply share their reads, windows load on hover. */
+async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, cards?: Reads) {
   const language = languageOf(path)
   if (!language || stat.kind !== 'file' || stat.size > CODE_BYTES) return null
-  const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${rows}`
+  const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${cards ? 'card' : 'window'}`
   const known = excerpts.get(key)
   if (known !== undefined) return known
-  const text = await $.fs.read(path).catch(() => undefined)
-  const excerpt = typeof text === 'string' ? excerptOf(text, language, line, rows) ?? null : null
+  let reading = cards?.get(path)
+  if (!reading) {
+    reading = $.fs.read(path).then(indexText).catch(() => undefined)
+    cards?.set(path, reading)
+  }
+  const file = await reading
+  // Another link to exactly the same line may have finished on this same read.
+  const cached = excerpts.get(key)
+  if (cached !== undefined) return cached
+  const excerpt = excerptOf(file, language, line, cards ? CARD_LINES : WINDOW_LINES, !cards) ?? null
   if (excerpts.size >= PLANS) excerpts.delete(excerpts.keys().next().value!)
   excerpts.set(key, excerpt)
   return excerpt
@@ -118,15 +125,17 @@ function link (run: Run, found: { start: number; end: number; link: number }[]):
  * own Markdown. Null when no path in it leads anywhere: the engine draws the reply.
  */
 async function planOf ($: Engine, text: string): Promise<Plan | null> {
+  // Even a bare filename needs an extension. Skip Markdown parsing and host calls for prose.
+  if (!/[\\/]|\.[a-z]/i.test(text)) return null
   // A relative path leads from the folder the shell is in, or else from the project's: Claude
   // names paths from the project even after a `cd` took the shell into one of its folders.
-  const cwd = await $.session.cwd()
-  const root = await $.session.root().catch(() => cwd)
+  const [cwd, project] = await Promise.all([$.session.cwd(), $.session.root().catch(() => undefined)])
+  const root = project ?? cwd
   const key = `${cwd}\n${root}\n${text}`
   const known = plans.get(key)
   if (known && Date.now() - known.at < PLAN_MS) return known.plan
 
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+  const home = text.includes('~') ? (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) : undefined
   type Pending = { run: Run; found: { start: number; end: number; paths: string[]; line?: number }[] }
   const pending: Pending[] = []
   const runsOf = (source: string) =>
@@ -187,8 +196,10 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
   })
   // With no window, a card shows a file of code or text: its lines are read now.
   if (!windowing) {
+    // Drop the full texts and indexes when the cards have their excerpts.
+    const reads: Reads = new Map()
     await Promise.all(targets.map(async target => {
-      const code = await excerptAt($, target.path, target.stat, target.line, CARD_LINES)
+      const code = await excerptAt($, target.path, target.stat, target.line, reads)
       if (code) target.code = code
     }))
   }
@@ -249,7 +260,7 @@ function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts:
           return (
             <Box key={`card:${run.link}:${part}`}>
               {client}
-              <Box position="absolute" top={-1 - (excerpt?.lines.length ?? 0)} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }} {...(excerpt && { backgroundColor: 'inverseText' })}>
+              <Box position="absolute" top={-1 - (excerpt?.height ?? 0)} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }} {...(excerpt && { backgroundColor: 'inverseText' })}>
                 <Text inverse wrap="truncate-end">{card}</Text>
                 {excerpt && <Code source={excerpt.source} path={target.path} startLine={excerpt.first} wrap="truncate-end" />}
               </Box>
@@ -360,10 +371,10 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
   window = opening
   const env: Record<string, string> = { QUICK_PEEK_FILE: path, QUICK_PEEK_SIZE: String(WINDOW_SIZE), QUICK_PEEK_LIFE: String(WINDOW_LIFE), QUICK_PEEK_HINT: 'click: show in Finder · ⌥ click: open' }
   const stat = await statOf($, path)
-  const code = stat && (await excerptAt($, path, stat, line, WINDOW_LINES))
+  const code = stat && (await excerptAt($, path, stat, line))
   if (!opening.isOpen) return
   if (code) {
-    const { source, ...shown } = code
+    const { source, height, ...shown } = code
     env.QUICK_PEEK_CODE = JSON.stringify(shown)
   }
   let isShown = false

@@ -26,8 +26,7 @@ const count = (n?: number) => (typeof n === 'number' && Number.isFinite(n) ? n :
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await update($, turn, () => null)
-    await update($, session, () => ZERO)
+    await Promise.all([update($, turn, () => null), update($, session, () => ZERO)])
     return next(e)
   })
 
@@ -39,12 +38,14 @@ export const register: Register = on => {
         output: count(usage.output_tokens),
         cached: count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens)
       }
-      await update($, turn, () => last)
-      await update($, session, total => ({
-        input: total.input + last.input,
-        output: total.output + last.output,
-        cached: total.cached + last.cached
-      }))
+      await Promise.all([
+        update($, turn, () => last),
+        update($, session, total => ({
+          input: total.input + last.input,
+          output: total.output + last.output,
+          cached: total.cached + last.cached
+        }))
+      ])
     }
     return next(e)
   })
@@ -54,12 +55,12 @@ export const register: Register = on => {
     const last = await read($, turn)
     if (last === null) return next(e)
 
-    const total = await read($, session)
+    const [total, hint] = await Promise.all([read($, session), next(e)])
     const { Box, Text } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="row">
-        {await next(e)}
+        {hint}
         <Text dimColor> · </Text>
         <Text color="suggestion">↑</Text>
         <Text> {short(last.input)}  </Text>

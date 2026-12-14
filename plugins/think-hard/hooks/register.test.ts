@@ -19,13 +19,13 @@ function world (on: On) {
   return { prompts, efforts }
 }
 
-const step = async ($: Engine, effort?: 'low' | 'high') => {
+const step = async ($: Engine, effort?: 'low' | 'high' | 'max') => {
   for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-sonnet-5-5', effort, messageCount: 1 })) void _
 }
 
 test('a prompt that starts with + is sent without the mark and thinks at max effort', async ($, on) => {
   const w = world(on)
-  await $.prompt.submit({ text: '+plan the refactor' })
+  await $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text: '+plan the refactor' })
   await step($, 'low')
   expect(w.prompts).toEqual(['plan the refactor'])
   expect(w.efforts).toEqual(['max'])
@@ -33,14 +33,21 @@ test('a prompt that starts with + is sent without the mark and thinks at max eff
 
 test('a prompt without the mark keeps the session effort', async ($, on) => {
   const w = world(on)
-  await $.prompt.submit({ text: 'plan the refactor' })
+  await $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text: 'plan the refactor' })
   await step($, 'low')
   expect(w.efforts).toEqual(['low'])
 })
 
 test('a model without an effort setting is left alone', async ($, on) => {
   const w = world(on)
-  await $.prompt.submit({ text: '+plan the refactor' })
+  await $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text: '+plan the refactor' })
   await step($)
   expect(w.efforts).toEqual([undefined])
+})
+
+test('a marked request already at maximum effort keeps it', async ($, on) => {
+  const w = world(on)
+  await $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text: '+plan' })
+  await step($, 'max')
+  expect(w.efforts).toEqual(['max'])
 })

@@ -7,6 +7,7 @@ const SURFACES = ['terminal', 'desktop'] as const
 const USAGE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: true,
   maxRows: 10,
   bodyColumns: 100,
@@ -372,4 +373,13 @@ test('the pane edits the queue on every surface that takes input', async ($, on)
     expect(w.queued()).toEqual(['second, rewritten', 'third'])
     await ui.unmount()
   }
+})
+
+test('startup prunes expired empty queues across batches but keeps pending work and recent cards', async ($, on) => {
+  const w = world(on)
+  for (let i = 0; i < 19; i++) w.store[`queue:old-${i}`] = { items: [], updatedAt: -8 * 86400000 }
+  w.store['queue:pending'] = { items: [{ text: 'keep' }], updatedAt: -8 * 86400000 }
+  w.store['card:rs-1'] = { title: 'Recent' }
+  await startSession($)
+  expect(Object.keys(w.store).sort()).toEqual(['card:rs-1', 'queue:pending', 'queue:s1'])
 })

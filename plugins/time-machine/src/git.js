@@ -59,7 +59,10 @@ async function git (run, argv, init = {}) {
  */
 export async function locate (run, cwd, session) {
   try {
-    const [top, gitDir] = await Promise.all([
+    const paths = await git(run, ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd })
+    const lines = paths.split(/\r?\n/)
+    // A folder name can itself contain a newline. Only then ask for the two paths separately.
+    const [top, gitDir] = lines.length === 2 ? lines : await Promise.all([
       git(run, ['rev-parse', '--show-toplevel'], { cwd }),
       git(run, ['rev-parse', '--absolute-git-dir'], { cwd })
     ])

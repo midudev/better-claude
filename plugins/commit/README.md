@@ -17,7 +17,7 @@ A Claude Code command: `/commit` asks what to do, then splits your changes into 
 | **Commit only** | Commits on the current branch and stops there. |
 | **Commit on a new branch** | Creates a branch named after the changes (`feat/side-panel`), commits there and pushes it. |
 
-- Reads the branch, `git status` and `git diff HEAD` before Claude starts (the staged diff in a repo with no commits yet, where `HEAD` does not exist).
+- Reads the branch and file status together with `git status -sb`. The diff includes every changed line and one line of context on either side. In a repo with no commits yet it reads the staged diff.
 - Never creates or switches branches unless you pick **Commit on a new branch**.
 - Stages only each group's files (unstaging with `git reset` first if other files are already staged), never `.env*` or secrets, and commits as `type(scope): summary`: in the configured language (English by default), imperative, under 72 characters, with a body only when the why is not obvious.
 - Never adds `Co-Authored-By`, Claude Code session links (`Claude-Session`) or any Claude or Anthropic attribution.
