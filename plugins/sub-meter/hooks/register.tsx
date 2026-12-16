@@ -103,9 +103,8 @@ function barOf (filled: number, mark: number | undefined) {
     const glyph = cell === mark ? '┃' : isUsed ? '━' : '─'
     const last = runs.at(-1)
     if (last?.part === part) last.text += glyph
-    else runs.push({ part, text: glyph })
+    else runs.push({ part, text: cell === 0 ? ' ' + glyph : glyph })
   }
-  runs[0].text = ' ' + runs[0].text
   return runs
 }
 
@@ -303,10 +302,10 @@ export const register: Register = (on, options) => {
             {fit.hasBar
               ? w.bar.map((run, at) =>
                   run.part === 'used'
-                    ? <Text color={colorFor(w.percent)} key={at}>{run.text}</Text>
+                    ? <Text color={colorFor(w.percent)} key={`${at}`}>{run.text}</Text>
                     : run.part === 'free'
-                      ? <Text dimColor key={at}>{run.text}</Text>
-                      : <Text bold key={at}>{run.text}</Text>
+                      ? <Text dimColor key={`${at}`}>{run.text}</Text>
+                      : <Text bold key={`${at}`}>{run.text}</Text>
                 )
               : null}
             <Text>{w.used}</Text>
