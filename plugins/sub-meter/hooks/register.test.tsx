@@ -260,9 +260,9 @@ test('a new measurement shows at once and is kept for the next session', async (
 })
 
 test('a window past its reset shows as empty', async ($, on) => {
-  const w = world(on)
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(10_000) }])
   await startSession($)
-  await w.clock.set(NOW + 3 * HOUR)
+  await w.clock.set(NOW + 16_000)
   const ui = await footer($)
   expect(await ui.find({ type: 'Text', text: ' 0%' })).toBeDefined()
 })
@@ -417,22 +417,22 @@ test('the mark moves as time goes by', { options: { display: 'session', showTime
   const w = world(on, [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(4 * HOUR) }])
   await startSession($)
   expect(await bar($)).toBe(' ─┃────────')
-  await w.clock.set(NOW + 3 * HOUR)
-  expect(await bar($)).toBe(' ───────┃──')
+  await w.clock.set(NOW + HOUR / 2)
+  expect(await bar($)).toBe(' ──┃───────')
 })
 
 test('the mark stays within the bar at both ends of the window', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
-  const w = world(on, [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(5 * HOUR) }])
+  world(on, [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(5 * HOUR) }])
   await startSession($)
   expect(await bar($)).toBe(' ┃─────────')
-  await w.clock.set(NOW + 5 * HOUR - 60_000)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(60_000) }], changed: ['rateLimits'] } as never)
   expect(await bar($)).toBe(' ─────────┃')
 })
 
 test('without a reset time, or past it, there is no mark', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
-  const w = world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(HOUR) }])
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(10_000) }])
   await startSession($)
-  await w.clock.set(NOW + 2 * HOUR)
+  await w.clock.set(NOW + 16_000)
   expect(await texts(await footer($))).toEqual(['5h', ' ──────────', ' 0%'])
   await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 58 }], changed: ['rateLimits'] } as never)
   expect(await texts(await footer($))).toEqual(['5h', ' ━━━━━━', '────', ' 58%'])
@@ -443,4 +443,12 @@ test('the mark keeps the bar its width: the meter gives it up where it did witho
   await startSession($)
   expect(await texts(await footer($, [], 56))).toEqual(['5h', ' ━━━━━', '┃', '────', ' 58%', ' ↻ 2h 10m'])
   expect(await texts(await footer($, [], 55))).toEqual(['5h', ' 58%', ' ↻ 2h 10m'])
+})
+
+test('after a /resume, which no session.start follows, the meter keeps moving', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
 })

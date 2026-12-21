@@ -227,11 +227,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // A /clear ends the conversation, not the process: no session.start follows it, so the timers stay,
+  // A /clear or a /resume ends the conversation, not the process: no session.start follows, so the timers stay,
   // and the next tick adopts the stored reading again in the new session. Until then the meter draws
   // the reading this process holds, as the new conversation holds none of the last one's values.
   on('session.end', ($, e, next) => {
-    if (e.reason === 'clear') seenAt = 0
+    if (e.reason === 'clear' || e.reason === 'resume') seenAt = 0
     else {
       stopTimers()
       reading = []
