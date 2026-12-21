@@ -1,6 +1,6 @@
 {
   "name": "commit",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "/commit asks whether to commit and push, only commit, or commit on a new branch, then splits your changes into Conventional Commits, one per logical group, on the branch you are on. Runs on Haiku 5.5.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",
@@ -16,6 +16,12 @@
       "title": "Commit language",
       "description": "Language of the commit messages, e.g. English or Spanish. Set it to \"repo\" to follow the language the repository's recent commits use.",
       "default": "English"
+    },
+    "removeAttribution": {
+      "type": "boolean",
+      "title": "Remove Claude's attribution",
+      "description": "Keep Co-Authored-By, session links and any other Claude or Anthropic attribution out of the commits. Off: commits carry the attribution your Claude Code settings add.",
+      "default": true
     }
   }
 }
