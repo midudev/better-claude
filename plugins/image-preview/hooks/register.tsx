@@ -168,6 +168,8 @@ async function follow ($: Engine) {
     moves++
   }
   sessionId = id
+  // The new conversation's list of the draft is empty, whatever the box still holds.
+  draftIds = []
   loading = new Set()
   folder = undefined
   listing = undefined
@@ -733,15 +735,19 @@ export const register: Register = (on, options) => {
     poll?.cancel()
     poll = undefined
     const result = await next(e)
-    const [program, term, kittyWindow, forceImages, sshConnection, sshTty] = await Promise.all([
+    const [program, term, kittyWindow, forceImages, sshConnection, sshTty, herdr, herdrApp] = await Promise.all([
       $.env.get('TERM_PROGRAM'),
       $.env.get('TERM'),
       $.env.get('KITTY_WINDOW_ID'),
       $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES'),
       $.env.get('SSH_CONNECTION'),
-      $.env.get('SSH_TTY')
+      $.env.get('SSH_TTY'),
+      $.env.get('HERDR_ENV'),
+      $.env.get('HC_TERMINAL_ID')
     ])
-    const isNative = program === 'ghostty' || term === 'xterm-ghostty' || term === 'xterm-kitty' || kittyWindow !== undefined
+    // Herdr, in a terminal or as an app, says it is Ghostty but draws no picture: only its label.
+    const isHerdr = herdr !== undefined || herdrApp !== undefined
+    const isNative = !isHerdr && (program === 'ghostty' || term === 'xterm-ghostty' || term === 'xterm-kitty' || kittyWindow !== undefined)
     const isForced = /^(1|true|yes|on)$/i.test(forceImages ?? '')
     graphics = isNative ? 'file' : isForced ? 'bytes' : 'none'
     isDrawing = false
@@ -765,9 +771,13 @@ export const register: Register = (on, options) => {
     return result
   })
 
+  // A /clear or a /resume goes on in this process with no session.start after it: the box is still
+  // looked at, and the next look finds the new session (see follow).
   on('session.end', ($, e, next) => {
-    poll?.cancel()
-    poll = undefined
+    if (e.reason !== 'clear' && e.reason !== 'resume') {
+      poll?.cancel()
+      poll = undefined
+    }
     closeWindow()
     return next(e)
   })
@@ -871,7 +881,8 @@ export const register: Register = (on, options) => {
     const below: RenderElement = await next(e)
     const bounds = {
       columns: Math.max(8, Math.min(MAX_COLUMNS, e.props.bodyColumns)),
-      rows: Math.max(4, Math.min(MAX_ROWS, e.props.maxRows - 1))
+      // Without the row the band keeps for its `n more`, under which the chips would be hidden.
+      rows: Math.max(4, Math.min(MAX_ROWS, e.props.maxRows - 1, e.props.scroll.bodyRows - 1))
     }
     if (inBand !== undefined) void check($, e.requestId, inBand).catch(() => undefined)
     return (
@@ -886,5 +897,14 @@ export const register: Register = (on, options) => {
         )}
       </Box>
     )
+  })
+
+  // A band taller than its room shows its first rows and hides the rest under `n more`. The chips
+  // are there to be hovered, so their row goes first, whatever other mods draw.
+  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
+    const { rows } = e.props
+    const at = rows.findIndex(row => row.plugin === 'image-preview' || row.plugin.startsWith('image-preview@'))
+    if (at < 1) return next(e)
+    return next({ ...e, props: { ...e.props, rows: [rows[at]!, ...rows.filter((_, i) => i !== at)] } })
   })
 }

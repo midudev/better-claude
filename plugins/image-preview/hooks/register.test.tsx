@@ -59,6 +59,7 @@ function world (
   // What `wslpath -w` prints for a path of the WSL distro.
   const windowsPath = (path: string) => `\\\\wsl.localhost\\Ubuntu${path.replaceAll('/', '\\')}`
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: session.id }))
   on('session.root', () => ({ value: '/project/app' }))
   on('session.cwd', () => ({ value: '/project/app' }))
@@ -312,6 +313,7 @@ test('after /clear the new session reads its images again', cells, async ($, on)
   await point(ui, 'chip:1')
   expect(await ui.find({ type: 'Text', text: /\[Image #1\] PNG/ })).toBeDefined()
 
+  await $.session.end({ reason: 'clear', sessionId: 's-1', resume: { id: 's-1' } })
   w.session.id = 's-2'
   await w.clock.advance(5000)
   expect(await ui.find({ key: 'image-1' })).toBeUndefined()
@@ -598,6 +600,38 @@ test('where the terminal cannot draw the picture, the card opens in a window of 
   expect(w.windows[0]!.isEnded).toBe(true)
 })
 
+for (const variable of ['HC_TERMINAL_ID', 'HERDR_ENV']) {
+  test(`inside Herdr (${variable}), which says it is Ghostty but draws no picture, the card opens in a window`, async ($, on) => {
+    const w = world(on, { draft: '[Image #1]', env: { TERM_PROGRAM: 'ghostty', TERM: 'xterm-ghostty', [variable]: '1' } })
+    await startSession($)
+    await w.clock.settle()
+    const ui = await band($)
+    await point(ui, 'chip:1')
+    await w.clock.advance(100)
+    expect(w.windows).toHaveLength(1)
+    expect(await ui.find({ key: 'image-1' })).toBeUndefined()
+  })
+}
+
+test('the chips go first in the band, where a short window does not hide them; without them it is left as it was', async ($, on) => {
+  world(on)
+  const order: string[][] = []
+  on('ui.render', { component: 'AbovePromptList' }, ($, e) => {
+    order.push(e.props.rows.map(row => row.plugin))
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const list = (plugins: string[]) => $.ui.mount({
+    plugin: 'image-preview',
+    surface: 'terminal',
+    component: 'AbovePromptList',
+    props: { ...BAND, rows: plugins.map(plugin => ({ plugin, tree: { type: 'Text', props: {}, children: [plugin] } as unknown as RenderElement })) }
+  })
+  await list(['context-meter', 'image-preview', 'after'])
+  await list(['context-meter', 'after'])
+  expect(order).toEqual([['image-preview', 'context-meter', 'after'], ['context-meter', 'after']])
+})
+
 test('moving from one image to the next ends the first window and opens the next', async ($, on) => {
   const w = world(on, { draft: '[Image #1] [Image #2]', files: { '1.png': 2048, '2.png': 2048 } })
   await startSession($)
@@ -749,4 +783,29 @@ test('32-bit BGRA retains partial alpha and treats a wholly unused alpha channel
   expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 0, 0, 0, 255, 128])
   bytes[61] = 0
   expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 255, 0, 0, 255, 255])
+})
+
+test('an image pasted after a /clear still gets its chip: the box goes on being looked at', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await $.session.end({ reason: 'clear', sessionId: 's-1', resume: { id: 's-1' } })
+  w.session.id = 's-2'
+  w.box.text = '[Image #1]'
+  await w.clock.advance(500)
+  expect(await (await band($)).find({ key: 'chip:1' })).toBeDefined()
+})
+
+test('a BMP whose channel mask takes all 32 bits is read, not looped over forever', () => {
+  const bytes = new Uint8Array(74)
+  const view = new DataView(bytes.buffer)
+  bytes.set([0x42, 0x4d])
+  view.setUint32(10, 70, true)
+  view.setUint32(14, 56, true)
+  view.setInt32(18, 1, true)
+  view.setInt32(22, 1, true)
+  view.setUint16(28, 32, true)
+  view.setUint32(30, 3, true)
+  view.setUint32(54, 0xffffffff, true)
+  view.setUint32(70, 0xffffffff, true)
+  expect([...parseBmp(bytes).data]).toEqual([255, 255, 255, 255])
 })

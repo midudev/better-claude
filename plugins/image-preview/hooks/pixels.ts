@@ -12,7 +12,7 @@ function channelOf (mask: number) {
   let shift = 0
   while (((mask >>> shift) & 1) === 0) shift++
   let bits = 0
-  while (((mask >>> (shift + bits)) & 1) === 1) bits++
+  while (shift + bits < 32 && ((mask >>> (shift + bits)) & 1) === 1) bits++
   return { shift, max: 2 ** bits - 1 }
 }
 
@@ -56,7 +56,7 @@ export function parseBmp (bytes: Uint8Array): Pixels {
         const value = view.getUint32(start + x * 4, true)
         for (let c = 0; c < 4; c++) {
           const channel = channels[c]
-          data[out + c] = channel ? Math.round((((value >>> channel.shift) & channel.max) * 255) / channel.max) : 255
+          data[out + c] = channel ? Math.round((((value >>> channel.shift) & channel.max) >>> 0) * 255 / channel.max) : 255
         }
         if (data[out + 3] !== 0) hasAlpha = true
       } else {
