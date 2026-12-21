@@ -60,7 +60,8 @@ const CHANGE_COLOR: Record<string, string> = { new: 'green', starting: 'green', 
 const PANE_TAG: Record<string, string> = { new: '← new', moved: '← moved', edited: '← edited' }
 // The row a slash command leaves in the transcript, which the model reads on its next request
 const COMMAND_RECORD = /<command-name>\/(?:after:)?(?:after|before)<\/command-name>/
-const COMMAND_ARGS = /<command-args>[\s\S]*?<\/command-args>/
+// To the last closing tag: a task may hold one of its own
+const COMMAND_ARGS = /<command-args>[\s\S]*<\/command-args>/
 // What a command answers: a reference to the card it drew ("#lq2x9k-3")
 const CARD_REF = /#([0-9a-z]+-[0-9a-z]+)\s*$/
 

@@ -39,4 +39,12 @@ describe('text', () => {
     assert.equal(bestMatch('tests', items('add unit tests', 'fix failing tests')), null)
     assert.equal(bestMatch('deploy', items('add tests')), null)
   })
+
+  test('two pasted prompts of thousands of words are compared at once', () => {
+    const prompt = name => Array.from({ length: 5000 }, (_, i) => `${name}${(i * 7919 % 4000).toString(36)}x`).join(' ')
+    const queued = items(...Array.from({ length: 10 }, (_, i) => prompt(`queued${i}`)))
+    const start = performance.now()
+    assert.equal(bestMatch(prompt('typed'), queued), null)
+    assert.ok(performance.now() - start < 2000)
+  })
 })
