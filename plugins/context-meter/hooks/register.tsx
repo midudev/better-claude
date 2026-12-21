@@ -82,7 +82,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A /clear or a /resume goes on in this process with no session.start after it: the checks go
+  // on, and the new conversation, which holds no fill yet, is shown its own at the next one.
   on('session.end', ($, e, next) => {
+    lastFill = null
+    if (e.reason === 'clear' || e.reason === 'resume') return next(e)
     timer?.cancel()
     timer = undefined
     return next(e)
