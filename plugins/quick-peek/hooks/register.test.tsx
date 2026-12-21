@@ -108,6 +108,9 @@ test('from a Windows folder a path lands on a Windows path; the form Git Bash wr
   expect(resolve('/Users/ana/x.mp4', 'D:\\app', home)).toBe('D:\\Users\\ana\\x.mp4')
   expect(resolve('../../../..', app, home)).toBe('C:\\')
   expect(resolve('D:\\videos\\a.mp4', app, home)).toBe('D:\\videos\\a.mp4')
+  expect(resolve('C:/Users/ana/../eva/x.mp4', 'D:\\app', home)).toBe('C:\\Users\\eva\\x.mp4')
+  expect(pathsIn('Mira C:/Users/ana/x.ts:12, y https://a.com/b.').map(({ target }) => target)).toEqual(['C:/Users/ana/x.ts'])
+  expect(pathOfSpan('C:/Users/ana/My Videos/a b.mp4')).toBe('C:/Users/ana/My Videos/a b.mp4')
   // Elsewhere a path from the root stays one.
   expect(resolve('/c/Users/ana', '/project/app', '/Users/ana')).toBe('/c/Users/ana')
 })

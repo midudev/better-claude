@@ -183,6 +183,9 @@ export function markerOf (item: Item, depth: number) {
   return `${level === 0 ? item.number : level === 1 ? LETTERS(item.number) : roman(item.number)}.`
 }
 
+// Text with nothing to read in it: a space counts only where two may break the line.
+const LITERAL = /(?:[^\\ `[<*_~]| (?! ))+/y
+
 /** The inline runs of a paragraph's markdown: code spans, emphasis, strikes, links; a hard break as `\n`. */
 export function inline (source: string, style: Style = {}): Run[] {
   const runs: Run[] = []
@@ -197,6 +200,13 @@ export function inline (source: string, style: Style = {}): Run[] {
   }
   let i = 0
   while (i < source.length) {
+    LITERAL.lastIndex = i
+    const literal = LITERAL.exec(source)
+    if (literal) {
+      text += literal[0]
+      i += literal[0].length
+      continue
+    }
     const c = source[i]!
     const rest = source.slice(i)
     if (c === '\\' && /^\\[!-/:-@[-`{-~]/.test(rest)) {
@@ -277,11 +287,15 @@ export function inline (source: string, style: Style = {}): Run[] {
 const ZERO = /^[̀-ͯ҃-҉֑-ֽؐ-ًؚ-ٟ​-‏⃐-⃿︀-️︠-︯]$/u
 const WIDE = /^[ᄀ-ᅟ⌚⌛〈〉⏩-⏬⏰⏳◽◾☔☕♈-♓♿⚓⚡⚪⚫⚽⚾⛄⛅⛎⛔⛪⛲⛳⛵⛺⛽✅✊✋✨❌❎❓-❕❗➕-➗➰➿⬛⬜⭐⭕⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦\u{1f300}-\u{1f64f}\u{1f680}-\u{1f6ff}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]$/u
 
+// Most of a reply: each a column wide.
+const ASCII = /^[\x20-\x7e]*$/
+
 /** The columns a character takes in the terminal. */
 const charWidth = (char: string) => (ZERO.test(char) ? 0 : WIDE.test(char) ? 2 : 1)
 
 /** The columns a text takes in the terminal. */
 export const widthOf = (text: string) => {
+  if (ASCII.test(text)) return text.length
   let width = 0
   for (const char of text) width += charWidth(char)
   return width
@@ -294,11 +308,14 @@ export const widthOf = (text: string) => {
 function cut (text: string, room: number, isPath: boolean) {
   let width = 0
   let end = 0
-  for (const char of text) {
-    const w = charWidth(char)
-    if (width + w > room) break
-    width += w
-    end += char.length
+  if (ASCII.test(text)) end = Math.max(0, Math.min(room, text.length))
+  else {
+    for (const char of text) {
+      const w = charWidth(char)
+      if (width + w > room) break
+      width += w
+      end += char.length
+    }
   }
   if (isPath && end < text.length) {
     const slash = text.lastIndexOf('/', end - 1)

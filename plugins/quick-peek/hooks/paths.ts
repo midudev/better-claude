@@ -16,14 +16,14 @@ const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>()]+/gi
 const CANDIDATE = new RegExp(
   [
     String.raw`(?:~|\.{1,2})?\/[^\s\`'"<>()[\]{}|*]+`,
-    String.raw`[A-Za-z]:\\[^\s\`'"<>()[\]{}|*]+`,
+    String.raw`[A-Za-z]:[\\/][^\s\`'"<>()[\]{}|*]+`,
     String.raw`\.?[\w@+-][\w@.+-]*(?:\/[\w@.+-]+)+\/?`,
     String.raw`\.?[\w@+-][\w@.+-]*\.[A-Za-z][A-Za-z0-9]{0,9}`
   ].map(source => `(?<![\\w/.~:\\\\@-])(?:${source})(?::\\d+(?::\\d+)?)?`).join('|'),
   'g'
 )
 // A whole inline code span that is a path: it may hold spaces when it starts as a path does.
-const SPAN = /^(?:(?:~|\.{1,2})?\/|[A-Za-z]:\\)[^\n`]*[^\s`]$/
+const SPAN = /^(?:(?:~|\.{1,2})?\/|[A-Za-z]:[\\/])[^\n`]*[^\s`]$/
 
 /** The path `found` names, with what a sentence or a line number adds after it cut; none when nothing is left. */
 function clean (text: string) {
@@ -68,12 +68,13 @@ export function nameOf (path: string) {
 
 /**
  * Where `target` lands: home for `~`, the working folder for a relative path; `.` and `..`
- * folded, no trailing `/`. A Windows path stays as written; from a Windows folder (`C:\…`) a
+ * folded, no trailing `/`. A Windows path stays as written, but for one
+ * written with `/` (`C:/…`), which takes `\`; from a Windows folder (`C:\…`) a
  * path lands on a Windows path, its parts joined by `\`.
  */
 export function resolve (target: string, cwd: string, home: string | undefined) {
   if (/^[A-Za-z]:\\/.test(target)) return target
-  if (DRIVE.test(cwd)) return resolveOnWindows(target, cwd, home)
+  if (DRIVE.test(target) || DRIVE.test(cwd)) return resolveOnWindows(target, cwd, home)
   let path = target
   if (path === '~' || path.startsWith('~/')) {
     if (!home) return undefined
@@ -102,7 +103,7 @@ function resolveOnWindows (target: string, cwd: string, home: string | undefined
   if (path === '~' || path.startsWith('~/')) {
     if (!home) return undefined
     path = home + path.slice(1)
-  } else if (!path.startsWith('/')) {
+  } else if (!path.startsWith('/') && !DRIVE.test(path)) {
     path = `${cwd}/${path}`
   }
   // From the root, home too: under Git Bash, HOME is `/c/Users/ana`.
