@@ -31,7 +31,9 @@ function world (on: On, { inRepo = true } = {}) {
     removed: [] as string[]
   }
 
-  on('session.id', () => ({ value: 's1' }))
+  // A /clear goes on under another session, whose conversation holds none of the last one's values
+  const session = { id: 's1' }
+  on('session.id', () => ({ value: session.id }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
@@ -84,8 +86,6 @@ function world (on: On, { inRepo = true } = {}) {
     if (e.init?.env?.GIT_INDEX_FILE) indexes.add(e.init.env.GIT_INDEX_FILE)
     if (!inRepo) return fail('fatal: not a git repository')
     if (disk.broken && verb !== 'rev-parse' && verb !== 'config') return fail('fatal: unable to write new index file')
-    // check-ignore answers 1 when nothing is ignored
-    if (verb === 'check-ignore') return disk.ignored.length ? ok(disk.ignored.map(path => `${path}\0`).join('')) : { value: { ...ok().value, exitCode: 1 } }
     if (verb === 'ls-files' && rest.includes('--others')) return ok(disk.ignored.map(path => `${path}\0`).join(''))
     if (verb === 'rev-parse') {
       const paths = rest.filter(flag => flag === '--show-toplevel' || flag === '--absolute-git-dir')
@@ -97,6 +97,10 @@ function world (on: On, { inRepo = true } = {}) {
       return ok(disk.diff.filter(([status]) => status === 'A').map(([, path]) => `${path}\0`).join(''))
     }
     if (verb === 'diff') {
+      if (rest.includes('--raw')) {
+        return ok(disk.diff.map(([status, path]) => `:100644 100644 aaaa bbbb ${status}\0${path}\0`).join('') +
+          disk.diff.map(([, path, add, del]) => `${add}\t${del}\t${path}\0`).join(''))
+      }
       return ok(rest.includes('--numstat')
         ? disk.diff.map(([, path, add, del]) => `${add}\t${del}\t${path}\0`).join('')
         : disk.diff.map(([status, path]) => `${status}\0${path}\0`).join(''))
@@ -105,7 +109,7 @@ function world (on: On, { inRepo = true } = {}) {
     if (verb === 'read-tree' && rest.includes('-u')) disk.tree = rest[rest.length - 1]!
     return ok()
   })
-  return { store, git, other, indexes, toasts, disk, clock, landed }
+  return { store, git, other, indexes, toasts, disk, clock, landed, session }
 }
 
 const startSession = ($: Engine) => $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
@@ -915,4 +919,29 @@ test('an index another session removed is seeded again before the next snapshot'
   w.disk.removed.push('/repo/.git/time-machine-s1.index')
   await turnOf($, 'third')
   expect(seeds()).toBeGreaterThan(before)
+})
+
+test('after a /clear or a /resume the states of the session before stay as they were', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await turnOf($, 'first')
+  const before = JSON.stringify(w.store['session:s1'])
+  // A jump Claude has not heard of: the new conversation has nothing to hear of it
+  await timeline($, 'undo')
+  const jumped = w.store['session:s1'] as Saved
+  expect(before).toBeDefined()
+
+  for (const [reason, id] of [['clear', 's2'], ['resume', 's3']] as const) {
+    await $.session.end({ reason, sessionId: w.session.id, resume: { id: w.session.id } })
+    w.session.id = id
+    w.git.length = 0
+    expect((await prompt($)).context ?? []).toEqual([])
+    await turnOf($, `in ${id}`)
+    expect(w.store['session:s1']).toEqual(jumped)
+    const { states, cursor } = w.store[`session:${id}`] as Saved
+    expect(states.map(state => [state.id, state.label])).toEqual([[1, 'start of the session'], [2, `in ${id}`]])
+    expect(cursor).toBe(2)
+    // Its snapshots have refs of their own, never the ones before
+    expect(w.git.filter(argv => argv[0] === 'update-ref').every(argv => argv[1]!.startsWith(`refs/time-machine/${id}/`))).toBe(true)
+  }
 })

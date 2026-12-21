@@ -125,7 +125,10 @@ async function addState ($: Engine, now: { tree: string; head: string | null }, 
   const run = runner($)
   const states = await read($, STATES)
   const id = nextId(states)
-  const commit = await keep(run, repo!, now, refOf(id), `time-machine: #${id} · ${label}`)
+  const [commit, files] = await Promise.all([
+    keep(run, repo!, now, refOf(id), `time-machine: #${id} · ${label}`),
+    parent ? changes(run, repo!, parent.tree, now.tree) : []
+  ])
   const state: State = {
     id,
     kind,
@@ -135,7 +138,7 @@ async function addState ($: Engine, now: { tree: string; head: string | null }, 
     tree: now.tree,
     head: now.head,
     parent: parent?.id ?? null,
-    files: parent ? await changes(run, repo!, parent.tree, now.tree) : [],
+    files,
     ...(prompt ? { prompt } : {})
   }
   await save($, [...states, state], state.id)
@@ -160,6 +163,45 @@ async function loadStates ($: Engine, saved: Saved | undefined) {
   await update($, SESSION, () => sessionId)
   const cursor = isLive ? await read($, CURSOR) : saved?.cursor ?? null
   await save($, states, cursor !== null && kept.has(cursor) ? cursor : null)
+}
+
+/** Takes up session `id`: its repository, the states kept for it, and nothing of the session before. */
+async function begin ($: Engine, id: string) {
+  sessionId = id
+  spinner?.cancel()
+  spinner = null
+  paneOpen = false
+  liveDoing = activity(null)
+  turn = null
+  ringAt = undefined
+  windows.clear()
+  const [persisted, located] = await Promise.all([
+    $.store.get(`session:${id}`),
+    $.session.cwd().then(cwd => locate(runner($), cwd, id))
+  ])
+  const saved = persisted as Saved | undefined
+  // A resumed or reloaded session picks up a jump Claude has not heard of yet
+  modelTree = typeof saved?.modelTree === 'string' ? saved.modelTree : null
+  jumped = saved?.jumped === true
+  repo = located
+  await loadStates($, saved)
+  await Promise.all([
+    update($, DIRTY, () => false),
+    update($, DEPARTED, () => null),
+    update($, NOTE, () => null),
+    update($, PREVIEW, () => null),
+    update($, SELECTED, () => null)
+  ])
+}
+
+/**
+ * A /clear or a /resume goes on in this process under another session, and no session.start
+ * says so. Without this its states would be numbered from 1 again under the session before,
+ * over that one's snapshots.
+ */
+async function follow ($: Engine) {
+  const id = await $.session.id()
+  if (sessionId !== '' && id !== sessionId) await exclusive(async () => { if (id !== sessionId) await begin($, id) })
 }
 
 /**
@@ -345,6 +387,7 @@ async function previewChosen ($: Engine) {
 
 /** /timeline: no argument opens the pane; `<n>`, `undo` and `redo` move the files. */
 async function timeline ($: Engine, args: string): Promise<{ text: string }> {
+  await follow($)
   const arg = args.trim().replace(/^#/, '').toLowerCase()
   if (arg === 'undo') return { text: await exclusive(() => undo($)) }
   if (arg === 'redo') return { text: await exclusive(() => redo($)) }
@@ -442,32 +485,8 @@ export const register: Register = (on, options) => {
       description: 'Time Machine: the states of your files, turn by turn · <n> | undo | redo',
       argumentHint: '[n | undo | redo]'
     })
-    sessionId = await $.session.id()
-    spinner?.cancel()
-    spinner = null
-    paneOpen = false
-    liveDoing = activity(null)
-    turn = null
     writing = 0
-    ringAt = undefined
-    windows.clear()
-    const [persisted, located] = await Promise.all([
-      $.store.get(`session:${sessionId}`),
-      $.session.cwd().then(cwd => locate(runner($), cwd, sessionId))
-    ])
-    const saved = persisted as Saved | undefined
-    // A resumed or reloaded session picks up a jump Claude has not heard of yet
-    modelTree = typeof saved?.modelTree === 'string' ? saved.modelTree : null
-    jumped = saved?.jumped === true
-    repo = located
-    await loadStates($, saved)
-    await Promise.all([
-      update($, DIRTY, () => false),
-      update($, DEPARTED, () => null),
-      update($, NOTE, () => null),
-      update($, PREVIEW, () => null),
-      update($, SELECTED, () => null)
-    ])
+    await begin($, await $.session.id())
     void exclusive(async () => {
       await pruneStore($)
       if (repo) {
@@ -492,7 +511,9 @@ export const register: Register = (on, options) => {
   // the files say nothing
   on('prompt.submit', async ($, e, next) => {
     // A slash command's prompt never reaches the model as a turn: the note waits for a real one
-    if (e.command || !jumped || !repo || modelTree === null) return next(e)
+    if (e.command) return next(e)
+    await follow($)
+    if (!jumped || !repo || modelTree === null) return next(e)
     const from = modelTree
     const note = await exclusive(() => jumpNote($, from))
     return next(note ? { ...e, context: [...(e.context ?? []), note] } : e)
@@ -500,6 +521,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await follow($).catch(() => undefined)
       // A snapshot taken outside a turn (a background agent) ends where the next turn begins
       if (turn?.start) await exclusive(() => finishTurn($)).catch(() => undefined)
       turn = { label: shorten(e.text) || '(continued)', prompt: e.text.trim().slice(0, PROMPT_MAX), start: null }

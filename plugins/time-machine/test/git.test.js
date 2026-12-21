@@ -1,12 +1,15 @@
 // The git side against a real git, on throwaway repositories: `node --test`.
 import { spawn } from 'node:child_process'
-import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { MoveBlocked, REF_ROOT, changes, forget, keep, locate, move, pin, prune, snapshot, treeOf } from '../src/git.js'
+
+// The person's own git settings (signing, hooks, a file system monitor) stay out of the tests.
+const GIT_ENV = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }
 
 /**
  * `$.process.run`, as the engine gives it, over node's child_process: it resolves with the exit
@@ -18,7 +21,7 @@ function run (argv, init = {}) {
     // Without stdin to send, the child starts with its input closed: writing to a child that has
     // already exited is an EPIPE, and on a fast runner git often exits first
     const hasStdin = init.stdin !== undefined
-    const child = spawn(argv[0], argv.slice(1), { cwd: init.cwd, env: { ...process.env, ...init.env }, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+    const child = spawn(argv[0], argv.slice(1), { cwd: init.cwd, env: { ...process.env, ...GIT_ENV, ...init.env }, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', chunk => { stdout += chunk })
@@ -36,22 +39,31 @@ function run (argv, init = {}) {
 /** The same, on a machine without `cp` (Windows outside Git Bash). */
 const runWithoutCp = (argv, init) => argv[0] === 'cp' ? Promise.reject(new Error('spawn cp ENOENT')) : run(argv, init)
 
-async function repository (t, { commit = true } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'time-machine-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  const sh = (...argv) => run(['git', ...argv], { cwd: dir })
-  await sh('init', '-q')
+// One repository is made with git, with and without its first commit; each test gets a copy.
+const templates = mkdtemp(join(tmpdir(), 'time-machine-template-')).then(async root => {
+  after(() => rm(root, { recursive: true, force: true }))
+  const dir = join(root, 'empty')
+  await mkdir(dir)
+  await run(['git', 'init', '-q'], { cwd: dir })
   // Configure the throwaway repo in one write. Windows must also keep LF on checkout.
   await Promise.all([
     appendFile(join(dir, '.git', 'config'), '\n[user]\nname = test\nemail = test@localhost\n[core]\nautocrlf = false\n'),
     writeFile(join(dir, '.gitignore'), 'secret.env\n'),
     writeFile(join(dir, 'a.txt'), 'one\n')
   ])
-  if (commit) {
-    await sh('add', '.')
-    await sh('commit', '-q', '-m', 'first')
-  }
-  return { dir, sh, file: name => join(dir, name) }
+  const committed = join(root, 'committed')
+  await cp(dir, committed, { recursive: true })
+  await run(['git', 'add', '.'], { cwd: committed })
+  await run(['git', 'commit', '-q', '-m', 'first'], { cwd: committed })
+  return { empty: dir, committed }
+})
+
+async function repository (t, { commit = true } = {}) {
+  const from = await templates
+  const dir = await mkdtemp(join(tmpdir(), 'time-machine-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await cp(commit ? from.committed : from.empty, dir, { recursive: true })
+  return { dir, sh: (...argv) => run(['git', ...argv], { cwd: dir }), file: name => join(dir, name) }
 }
 
 const exists = path => access(path).then(() => true, () => false)
@@ -172,6 +184,74 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     const now = await treeOf(run, repo)
     await assert.rejects(move(run, repo, now.tree, before.tree), error => error instanceof MoveBlocked && error.paths.includes('config.local.json'))
     assert.equal(await readFile(file('config.local.json'), 'utf8'), 'precious\n')
+  })
+
+  test('a jump that turns a folder back into a file refuses when the folder holds an ignored file', async t => {
+    const { dir, file } = await repository(t)
+    const repo = await locate(run, dir, 's')
+    await writeFile(file('config'), 'a file\n')
+    const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
+    await rm(file('config'))
+    await mkdir(file('config'))
+    await writeFile(file('config/settings.json'), '{}\n')
+    await writeFile(file('config/secret.env'), 'precious\n')
+    const now = await treeOf(run, repo)
+    await assert.rejects(move(run, repo, now.tree, before.tree), error => error instanceof MoveBlocked && error.paths.includes('config/secret.env'))
+    assert.equal(await readFile(file('config/secret.env'), 'utf8'), 'precious\n')
+  })
+
+  test('a jump that brings back a folder refuses when an ignored file has its name, however deep', async t => {
+    const { dir, file, sh } = await repository(t)
+    const repo = await locate(run, dir, 's')
+    await mkdir(file('out/deep'), { recursive: true })
+    await writeFile(file('out/deep/a.txt'), 'kept\n')
+    const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
+    await rm(file('out'), { recursive: true })
+    await writeFile(file('.gitignore'), 'secret.env\nout\n')
+    await sh('commit', '-qam', 'ignore it')
+    const now = await treeOf(run, repo)
+    const refuses = path => assert.rejects(move(run, repo, now.tree, before.tree), error => error instanceof MoveBlocked && error.paths.includes(path))
+
+    await writeFile(file('out'), 'precious\n')
+    await refuses('out')
+    // Inside a folder ignored whole, which git lists as one entry
+    await rm(file('out'))
+    await mkdir(file('out'))
+    await writeFile(file('out/deep'), 'precious\n')
+    await refuses('out/deep')
+    await rm(file('out/deep'))
+    await mkdir(file('out/deep'))
+    await writeFile(file('out/deep/a.txt'), 'precious\n')
+    await refuses('out/deep/a.txt')
+    assert.equal(await readFile(file('out/deep/a.txt'), 'utf8'), 'precious\n')
+
+    // Ignored files that are in nobody's way stop nothing
+    await rm(file('out/deep/a.txt'))
+    await writeFile(file('out/other.txt'), 'mine\n')
+    await move(run, repo, now.tree, before.tree)
+    assert.equal(await readFile(file('out/deep/a.txt'), 'utf8'), 'kept\n')
+    assert.equal(await readFile(file('out/other.txt'), 'utf8'), 'mine\n')
+  })
+
+  test('a snapshot after the first asks git in two steps, and changes in one process', async t => {
+    const { dir, file } = await repository(t)
+    const repo = await locate(run, dir, 's')
+    const before = await treeOf(run, repo)
+    await writeFile(file('a.txt'), 'two\n')
+    const calls = []
+    let running = 0
+    let steps = 0
+    const counting = async (argv, init) => {
+      if (running++ === 0) steps++
+      calls.push(argv[1])
+      try { return await run(argv, init) } finally { running-- }
+    }
+    const after = await treeOf(counting, repo)
+    assert.deepEqual(calls.sort(), ['add', 'ls-files', 'rev-parse', 'write-tree'])
+    assert.equal(steps, 2)
+    calls.length = 0
+    assert.deepEqual(await changes(counting, repo, before.tree, after.tree), [{ path: 'a.txt', status: 'M', added: 1, removed: 1 }])
+    assert.deepEqual(calls, ['diff'])
   })
 
   test('a file that becomes ignored leaves the snapshots: no secret is kept', async t => {
