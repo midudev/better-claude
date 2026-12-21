@@ -84,7 +84,7 @@ Rules:
 
 Reply in exactly this form: the first line holds only the ISO 639-1 code of the language you speak (es, en, pt, fr...), and the narration starts on the second line.`
 
-const enabled = atom({ plugin: 'narrator', key: 'isEnabled' } as const, false)
+const enabled = atom({ plugin: 'narrator', key: 'isEnabled' } as const, null)
 const speech = atom({ plugin: 'narrator', key: 'speech' } as const, null)
 const sweepStep = atom({ plugin: 'narrator', key: 'sweepStep' } as const, 0)
 
@@ -110,6 +110,8 @@ let lastSaid: { text: string; language: string } | undefined
 let lastAnswer: { answer: string; request: string } | undefined
 // The sweep across the switch, running while it speaks.
 let sweep: Timer | undefined
+// Whether it is on. A /clear or a /resume goes on in this process, and the new conversation holds
+// none of the last one's values: this one stands until it does.
 let isNarratorEnabled = false
 let lastCellsText = ''
 let lastCells: string[] = []
@@ -441,7 +443,8 @@ async function narrate ($: EngineInterface, answer: string) {
     // is known (macOS tells it from the text). With a language set, only when its words or the request
     // tell it is in that language: any other, the model says in it.
     const direct = plain(answer)
-    const ownLanguage = guessLanguage(answer) || guessLanguage(`${request}\n${answer}`)
+    const answerLanguage = guessLanguage(answer)
+    const ownLanguage = answerLanguage || guessLanguage(`${request}\n${answer}`)
     const directLanguage = ownLanguage || spokenLanguage
     const isReadable = settings.language ? ownLanguage === settings.language : directLanguage !== '' || (await platformOf($)) === 'macos'
     if (direct !== '' && direct.length <= settings.shortAnswer && isReadable) {
@@ -457,7 +460,6 @@ async function narrate ($: EngineInterface, answer: string) {
     // Claude's closing question is said as Claude wrote it, after the narration: the model, asked to
     // pass it on, sometimes reports it ("I ask whether to do it") or drops it. Only when the answer is in
     // the language to speak: a question in another one is left to the model to ask in it.
-    const answerLanguage = guessLanguage(answer)
     const question = asked !== '' && answerLanguage !== '' && answerLanguage !== asked ? '' : finalQuestion(answer)
     const reply = await $.model.complete(
       // A short summary: no deep thinking, so it is said right after the turn.
@@ -528,7 +530,7 @@ function press ($: EngineInterface) {
 /** Switches the narrator on or off (no `value`: the other way), and keeps it for the next sessions. */
 async function setEnabled ($: EngineInterface, value?: boolean) {
   let isEnabled = false
-  await update($, enabled, now => (isEnabled = value ?? !now))
+  await update($, enabled, now => (isEnabled = value ?? !(now ?? isNarratorEnabled)))
   isNarratorEnabled = isEnabled
   if (!isEnabled) silence()
   await $.store.set('enabled', isEnabled)
@@ -587,6 +589,12 @@ function roomOf (e: { surface: string; viewport?: RenderViewport }) {
   if (e.surface !== 'terminal' || e.viewport === undefined) return Infinity
   return e.viewport.columns - FOOTER_PADDING - FOOTER_GAP - MODE_LABEL - (hintWidth > 0 ? 1 + hintWidth : 0)
 }
+
+/**
+ * Whether the desktop app draws the session. It starts its sessions as not interactive, as
+ * `claude -p` does, yet someone is at them; a plain `-p` run draws nowhere.
+ */
+const isInDesktopApp = async ($: EngineInterface) => (await $.session.surfaces()).includes('desktop')
 
 export const register: Register = (on, options) => {
   // Whether someone is at the session. Until session.start says otherwise (a mod loaded in the middle
@@ -676,26 +684,29 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
-    if (isInteractive && isNarratorEnabled && e.agentId === undefined && actions.length < MAX_ACTIONS) {
+    if (isNarratorEnabled && e.agentId === undefined && actions.length < MAX_ACTIONS && (isInteractive || await isInDesktopApp($))) {
       actions.push(describe(e) + (result.deny !== undefined ? ' (denied)' : result.isError ? ' (failed)' : ''))
     }
     return result
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
+    // Asked before the turn ends: a prompt sent while waiting for it would not silence this narration.
+    const isAttended = isInteractive || await isInDesktopApp($)
     const result = await next(e)
     // Kept on or off, so `/narrator read` can read it whenever it is asked.
     if (e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) {
       lastAnswer = { answer: e.answer, request }
-      if (isInteractive && isNarratorEnabled) void narrate($, e.answer)
+      if (isAttended && isNarratorEnabled) void narrate($, e.answer)
     }
     return result
   })
 
   on('command.run', { command: 'recap' }, async ($, e, next) => {
     silence()
+    const isAttended = isInteractive || await isInDesktopApp($)
     const result = await next(e)
-    if (isInteractive && isNarratorEnabled && result.text?.trim() && !NO_RECAP.test(result.text)) {
+    if (isAttended && isNarratorEnabled && result.text?.trim() && !NO_RECAP.test(result.text)) {
       actions = []
       void narrate($, result.text)
     }
@@ -708,7 +719,8 @@ export const register: Register = (on, options) => {
   // Where the row is short it gives up "on" or "off", then the language, then "narrator" (or
   // "narrating"): its sign and color still tell.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
-    const [isEnabled, speaking, beneath] = await Promise.all([read($, enabled), read($, speech), next(e)])
+    const [stored, speaking, beneath] = await Promise.all([read($, enabled), read($, speech), next(e)])
+    const isEnabled = stored ?? isNarratorEnabled
     const step = speaking ? await read($, sweepStep) : 0
     const hasBeneath = e.props.modes.length > 0 || !isBlank(beneath)
     const { Box, Button, Text } = $.ui.resolve(e)

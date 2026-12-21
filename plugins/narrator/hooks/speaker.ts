@@ -421,7 +421,11 @@ dir=$TMPDIR
 [ -n "$dir" ] || dir=/tmp
 dir="$dir/claude-narrator-queue-$(id -u)"
 here=$PWD
-mkdir -p "$dir" 2>/dev/null && cd "$dir" 2>/dev/null || exec "$@"
+# In a temp folder every user shares, someone else may have made it first, or a link by its name to
+# have files emptied and removed elsewhere: only a folder of one's own, closed to the rest, is used.
+mkdir -m 700 "$dir" 2>/dev/null
+if [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -O "$dir" ]; then exec "$@"; fi
+chmod 700 "$dir" 2>/dev/null && cd "$dir" 2>/dev/null || exec "$@"
 mine=$NARRATOR_TICKET-$$
 : > "$mine" 2>/dev/null || { cd "$here"; exec "$@"; }
 pid=

@@ -681,7 +681,8 @@ test("a subagent's turn and an interrupted turn are not narrated", async ($, on)
 
 test('a session nobody is at (claude -p) is not narrated: no model call, no speaker', async ($, on) => {
   const w = world(on, { store: { enabled: true } })
-  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: false })
+  on('session.surfaces', () => ({ value: [] }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
   await turn($)
   await turn($, { answer: 'ok' })
   await recap($)
@@ -689,6 +690,20 @@ test('a session nobody is at (claude -p) is not narrated: no model call, no spea
   expect(w.prompts).toHaveLength(0)
   expect(w.spoken).toHaveLength(0)
   expect(w.said).toHaveLength(0)
+})
+
+test('in the desktop app, whose sessions start as not interactive, the answer is narrated', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  // The app attaches once the session has started.
+  let surfaces: 'desktop'[] = []
+  on('session.surfaces', () => ({ value: surfaces }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
+  surfaces = ['desktop']
+  const speech = w.nextSpeech()
+  await turn($)
+  await speech
+  expect(w.prompts).toHaveLength(1)
+  expect(w.spoken).toHaveLength(1)
 })
 
 test('a new prompt silences the narration on its way', async ($, on) => {
@@ -1113,4 +1128,30 @@ test('the Windows speaker never interpolates narration into command source', () 
   expect(WINDOWS).toContain("@('cmd', 'cmd.exe')")
   expect(WINDOWS).toContain("'while (Get-Process -Id ' + $parentPid")
   expect(WINDOWS).toContain("' /T /F *> $null'")
+})
+
+test('after a /clear, whose conversation holds no value, the switch still reads on and a click turns it off', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  let isCleared = false
+  on('state.get', { plugin: 'narrator', key: 'isEnabled' }, async ($, e, next) => {
+    const answer = await next(e)
+    return isCleared && answer.value !== undefined ? { value: { ...answer.value, value: undefined } } : answer
+  })
+  on('state.set', { plugin: 'narrator', key: 'isEnabled' }, ($, e, next) => {
+    isCleared = false
+    return next(e)
+  })
+  await startSession($)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  isCleared = true
+  const ui = await footer($)
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
+  await ui.press({ key: 'narrator' })
+  expect(w.store.enabled).toBe(false)
+})
+
+test('a long word with no slash is read at once', () => {
+  const start = performance.now()
+  expect(plain('a'.repeat(100_000))).toHaveLength(100_000)
+  expect(performance.now() - start).toBeLessThan(1000)
 })
