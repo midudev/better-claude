@@ -1,6 +1,6 @@
 {
   "name": "think-hard",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Start a prompt with + and that turn thinks at max effort. Other prompts keep the session's effort.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",

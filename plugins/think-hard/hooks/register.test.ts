@@ -4,12 +4,12 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 /** What sits beneath the mod: the prompts that reach Claude and the effort each request asks for. */
-function world (on: On) {
+function world (on: On, { drop }: { drop?: string } = {}) {
   const prompts: string[] = []
   const efforts: unknown[] = []
   on('prompt.submit', ($, e) => {
     prompts.push(e.text)
-    return { text: e.text }
+    return drop === undefined ? { text: e.text } : { drop }
   })
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('turn.step', async function* ($, e) {
@@ -50,4 +50,27 @@ test('a marked request already at maximum effort keeps it', async ($, on) => {
   await $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text: '+plan' })
   await step($, 'max')
   expect(w.efforts).toEqual(['max'])
+})
+
+const submit = ($: Engine, text: string, turnId?: string) => $.prompt.submit({ wait: false, origin: { kind: 'composer' }, text, turnId } as never)
+const complete = ($: Engine, agentId?: string) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer', agentId } as never)
+
+test('the turn goes on at max effort after a subagent ends, or a prompt without the mark is typed over it', async ($, on) => {
+  const w = world(on)
+  await submit($, '+plan the refactor')
+  await complete($, 'agent-1')
+  await step($, 'low')
+  await submit($, 'and the tests', 't1')
+  await step($, 'low')
+  expect(w.efforts).toEqual(['max', 'max'])
+  await complete($)
+  await step($, 'low')
+  expect(w.efforts.at(-1)).toBe('low')
+})
+
+test('a marked prompt that was dropped leaves the next turn alone', async ($, on) => {
+  const w = world(on, { drop: 'not now' })
+  await submit($, '+plan the refactor')
+  await step($, 'low')
+  expect(w.efforts).toEqual(['low'])
 })

@@ -17,7 +17,7 @@ Claude gets `plan the refactor of the parser`, without the `+`, and every model 
 
 ## How it works
 
-One hooks module ([`hooks/register.ts`](hooks/register.ts)): `prompt.submit` marks the turn and drops the `+`, `turn.step` sets `effort: 'max'` on each request of a marked turn, `turn.complete` clears the mark.
+One hooks module ([`hooks/register.ts`](hooks/register.ts)): `prompt.submit` marks the turn and drops the `+`, `turn.step` sets `effort: 'max'` on each request of a marked turn, `turn.complete` clears the mark. A subagent that finishes, or a prompt without the `+` typed while the turn runs, leaves the mark in place.
 
 ## Development
 
