@@ -10,14 +10,16 @@ const LOOKS_EXACTLY = new RegExp(`^(?:env|${GIT}(?:branch(?:\\s+(?:-a|-r|-v|-vv|
 // substitution (`$(…)`, backticks, `<(…)`), tee and xargs, and the options that write a file or
 // run a command (find -delete/-exec/-fls, fd -x/--exec, git diff --output, tree -o, rg --pre).
 // Some of them are harmless elsewhere (grep -o): those just get a snapshot they did not need
-const WRITES = /[>`]|[$<]\(|\b(?:tee|xargs)\b|\s-(?:delete|exec|execdir|ok|fls|fprint\S*|[xXo])(?:\s|$)|\s--(?:exec(?:-batch)?|output|pre)\b/
+const WRITES = /[>`]|[$<]\(|\b(?:tee|xargs)\b|\s-(?:delete|exec|execdir|ok|okdir|fls|fprint\S*|[xXo])(?:\s|$)|\s--(?:exec(?:-batch)?|output|pre)\b/
+// fd and tree take their short options together, or with the value attached: `fd -Hx rm`, `tree -ao f`
+const CLUSTERED = /(?:^|[|;&\n])\s*(?:fd|tree)\s(?:[^|;&\n]*\s)?-[A-Za-z]*[xXo]/
 // Redirections that write nothing: an error stream into the output, or anything into /dev/null
 const HARMLESS = /\s*(?:\d?>&\d|\d?>\s*\/dev\/null)/g
 
 /** @param {string} command */
 export function readOnly (command) {
   const plain = command.replace(HARMLESS, '')
-  if (WRITES.test(plain)) return false
+  if (WRITES.test(plain) || CLUSTERED.test(plain)) return false
   // A lone `&` runs two commands as much as `;` does
   const segments = plain.split(/\|\||&&|[|;&\n]/).map(part => part.trim()).filter(Boolean)
   return segments.length > 0 && segments.every(part => LOOKS.test(part) || LOOKS_EXACTLY.test(part))

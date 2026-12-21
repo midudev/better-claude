@@ -52,7 +52,8 @@ function run () {
   panel.hasShadow = true
   panel.opaque = false
   panel.backgroundColor = $.NSColor.clearColor
-  panel.collectionBehavior = 1 | 16 | 256
+  // On every space, full-screen ones too; transient, so Mission Control hides it.
+  panel.collectionBehavior = 1 | 8 | 256
   const backdrop = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, outer.width, outer.height))
   backdrop.material = 13
   backdrop.state = 1
@@ -66,9 +67,18 @@ function run () {
   panel.contentView = backdrop
   panel.orderFrontRegardless
   say('shown')
+  // Another app coming to the front (Cmd-Tab) moves no pointer over the terminal, so nothing says
+  // the pointer left: the window ends itself.
+  const frontmost = () => {
+    const app = $.NSWorkspace.sharedWorkspace.frontmostApplication
+    return app.isNil() ? undefined : app.processIdentifier
+  }
+  const owner = frontmost()
   const end = Date.now() + (Number(read('IMAGE_PREVIEW_LIFE')) || 120) * 1000
   while (Date.now() < end) {
     $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.1))
+    const now = frontmost()
+    if (owner !== undefined && now !== undefined && now !== owner) return
     say('.')
   }
 }
@@ -150,7 +160,7 @@ $largest = if ($env:IMAGE_PREVIEW_SIZE) { [int]$env:IMAGE_PREVIEW_SIZE } else { 
 $life = if ($env:IMAGE_PREVIEW_LIFE) { [int]$env:IMAGE_PREVIEW_LIFE } else { 120 }
 # A form that shows without taking the focus, as a tool window, topmost, the pointer passing through.
 # Compiled once into the temp folder, then loaded from there: compiling takes a second.
-$assembly = Join-Path $env:TEMP 'image-preview-popup-1.dll'
+$assembly = Join-Path $env:TEMP 'image-preview-popup-2.dll'
 if (-not (Test-Path $assembly)) {
   try {
   Add-Type -OutputAssembly $assembly -OutputType Library -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
@@ -164,36 +174,67 @@ public class ImagePreviewPopup : System.Windows.Forms.Form {
     }
   }
 }
+public static class ImagePreviewDpi {
+  [System.Runtime.InteropServices.DllImport("user32.dll")]
+  static extern bool SetProcessDpiAwarenessContext(System.IntPtr context);
+  [System.Runtime.InteropServices.DllImport("user32.dll")]
+  static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);
+  [System.Runtime.InteropServices.DllImport("user32.dll")]
+  static extern uint GetDpiForWindow(System.IntPtr window);
+
+  public static void PerMonitor() {
+    var perMonitorV2 = new System.IntPtr(-4);
+    try {
+      // PowerShell may have already set the process default. The popup runs on this thread.
+      if (!SetProcessDpiAwarenessContext(perMonitorV2)) SetThreadDpiAwarenessContext(perMonitorV2);
+    } catch (System.EntryPointNotFoundException) { }
+  }
+
+  public static double Scale(System.IntPtr window) {
+    try {
+      uint dpi = GetDpiForWindow(window);
+      return dpi == 0 ? 1.0 : dpi / 96.0;
+    } catch (System.EntryPointNotFoundException) { return 1.0; }
+  }
+}
 '@
   } catch {
     # Another preview compiling it at the same time: its file is used.
   }
 }
 Add-Type -Path $assembly
+[ImagePreviewDpi]::PerMonitor()
 try { $image = [System.Drawing.Image]::FromFile($env:IMAGE_PREVIEW_FILE) } catch { [Console]::Out.WriteLine('error: cannot read the image'); exit 1 }
 $cursor = [System.Windows.Forms.Cursor]::Position
 $area = [System.Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
-$fit = [Math]::Min(1.0, [Math]::Min($largest / [Math]::Max($image.Width, $image.Height), [Math]::Min($area.Width * 0.7 / $image.Width, $area.Height * 0.7 / $image.Height)))
-$pad = 6
-$gap = 18
-$width = [int]($image.Width * $fit) + $pad * 2
-$height = [int]($image.Height * $fit) + $pad * 2
-# Above the pointer and to its right; under it, or to its left, where there is no room: never over
-# the pointer, which stays on the terminal.
-$x = $cursor.X + $gap
-$y = $cursor.Y - $gap - $height
-if ($y -lt $area.Top) { $y = $cursor.Y + $gap }
-if ($x + $width -gt $area.Right) { $x = $cursor.X - $gap - $width }
-$x = [Math]::Max($area.Left, [Math]::Min($x, $area.Right - $width))
-$y = [Math]::Max($area.Top, [Math]::Min($y, $area.Bottom - $height))
 $form = New-Object ImagePreviewPopup
 $form.FormBorderStyle = 'None'
 $form.ShowInTaskbar = $false
 $form.TopMost = $true
 $form.StartPosition = 'Manual'
-$form.Bounds = New-Object System.Drawing.Rectangle($x, $y, $width, $height)
+# Create the handle while hidden on the pointer's monitor, even at its edges.
+$form.Bounds = New-Object System.Drawing.Rectangle($area.Left, $area.Top, 1, 1)
+$scale = [ImagePreviewDpi]::Scale($form.Handle)
+
+function Set-PreviewBounds ($form, $image, $cursor, $area, $scale, $largest) {
+  $fit = [Math]::Min(1.0, [Math]::Min(($largest * $scale) / [Math]::Max($image.Width, $image.Height), [Math]::Min($area.Width * 0.7 / $image.Width, $area.Height * 0.7 / $image.Height)))
+  $pad = [int](6 * $scale)
+  $gap = [int](18 * $scale)
+  $width = [int]($image.Width * $fit) + $pad * 2
+  $height = [int]($image.Height * $fit) + $pad * 2
+  # Above the pointer and to its right; under it, or to its left, where there is no room: never over
+  # the pointer, which stays on the terminal.
+  $x = $cursor.X + $gap
+  $y = $cursor.Y - $gap - $height
+  if ($y -lt $area.Top) { $y = $cursor.Y + $gap }
+  if ($x + $width -gt $area.Right) { $x = $cursor.X - $gap - $width }
+  $x = [Math]::Max($area.Left, [Math]::Min($x, $area.Right - $width))
+  $y = [Math]::Max($area.Top, [Math]::Min($y, $area.Bottom - $height))
+  $form.Bounds = New-Object System.Drawing.Rectangle($x, $y, $width, $height)
+  $form.Padding = New-Object System.Windows.Forms.Padding($pad)
+}
+Set-PreviewBounds $form $image $cursor $area $scale $largest
 $form.BackColor = [System.Drawing.Color]::FromArgb(32, 32, 32)
-$form.Padding = New-Object System.Windows.Forms.Padding($pad)
 $form.Opacity = 0.99
 $box = New-Object System.Windows.Forms.PictureBox
 $box.Dock = 'Fill'
@@ -253,3 +294,6 @@ export function encodedCommand (script: string) {
 
 /** How PowerShell runs one of these scripts: no profile, no prompts, no script policy in the way. */
 export const powershell = (script: string) => ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
+
+/** Opens IMAGE_PREVIEW_FILE with its app, as a double-click does, without starting Explorer. */
+export const OPEN_FILE = 'Invoke-Item -LiteralPath $env:IMAGE_PREVIEW_FILE'

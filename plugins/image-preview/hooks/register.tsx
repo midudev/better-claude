@@ -1,9 +1,9 @@
 import { atom, memberOf, read, update } from 'claude-code'
-import type { Elements, EngineInterface, EventOf, Register, RenderElement } from 'claude-code'
+import type { Elements, EngineInterface, EventOf, ImageSource, Register, RenderElement } from 'claude-code'
 
 import { fit, parseBmp, toCells } from './pixels'
 import type { Pixels } from './pixels'
-import { LINUX, MACOS, WINDOWS, WINDOWS_CONVERT, powershell } from './window'
+import { LINUX, MACOS, OPEN_FILE, WINDOWS, WINDOWS_CONVERT, powershell } from './window'
 import type { Picture, Shown } from '../types'
 
 type Engine = EngineInterface
@@ -50,9 +50,17 @@ const VIEW_BYTES = 2 * 1024 * 1024
 // The longest side of the picture in a window of its own, in points, and the most seconds it stays.
 const WINDOW_SIZE = 800
 const WINDOW_LIFE = 120
+// How long after a card is drawn the terminal is asked whether it draws its picture, and how often.
+const CHECK_MS = 100
+const CHECK_TRIES = 20
 
 /** The ids of the `[Image #N]` placeholders in a text, each once, in order. */
-export const idsIn = (text: string) => [...new Set([...text.matchAll(TOKEN)].map(match => Number(match[1])))]
+export function idsIn (text: string) {
+  if (!text.includes('[Image #')) return []
+  const ids = new Set<number>()
+  for (const match of text.matchAll(TOKEN)) ids.add(Number(match[1]))
+  return [...ids]
+}
 
 const sameIds = (a: readonly number[], b: readonly number[] = []) => a.length === b.length && a.every((id, i) => id === b[i])
 
@@ -61,11 +69,18 @@ const sizeOf = (bytes: number) =>
 
 // How the terminal draws the picture itself: Ghostty and kitty read the file; one Claude Code was
 // told draws pictures (CLAUDE_CODE_FORCE_TERMINAL_IMAGES) is sent its bytes; any other gets it in
-// colored cells.
+// colored cells. One found not to read the file is sent the bytes; one found to draw no picture,
+// none. Whether the terminal was seen drawing one, and whether it is being asked now.
 let graphics: 'none' | 'file' | 'bytes' = 'none'
+let isDrawing = false
+let isChecking = false
+// Whether a card may open in a window of its own here: the option on, a person at the terminal,
+// not over SSH.
+let canWindow = false
 let sessionId: string | undefined
 let folder: string | undefined
-let madeFolder: string | undefined
+let listing: Promise<Map<string, string>> | undefined
+let making: { path: string; done: Promise<void> } | undefined
 // Claude Code's temp folder for every session of this user.
 let temp: string | undefined
 type Platform = 'macos' | 'linux' | 'windows' | 'other'
@@ -84,7 +99,7 @@ let windowing: Platform | undefined
 let window: { id: number; isOpen: boolean } | undefined
 // The pictures read, shrunk, by id; the cells drawn of them, by id and size.
 const thumbs = new Map<number, Pixels>()
-const loading = new Set<number>()
+let loading = new Set<number>()
 const failed = new Set<number>()
 const cells = new Map<string, string>()
 // The PNG bytes, base64, sent to a terminal that is not known to read files, by id.
@@ -153,8 +168,12 @@ async function follow ($: Engine) {
     moves++
   }
   sessionId = id
+  // The new conversation's list of the draft is empty, whatever the box still holds.
+  draftIds = []
+  loading = new Set()
   folder = undefined
-  madeFolder = undefined
+  listing = undefined
+  making = undefined
   thumbs.clear()
   failed.clear()
   cells.clear()
@@ -184,26 +203,47 @@ async function tempFolder ($: Engine) {
  */
 async function sessionFolder ($: Engine) {
   if (folder) return folder
-  const id = await $.session.id()
-  const root = (temp ??= await tempFolder($))
-  const names = new Set([await $.session.root(), await $.session.cwd()].map(path => path.replace(/[^a-zA-Z0-9]/g, '-')))
+  const [id, root, project, cwd] = await Promise.all([$.session.id(), temp ?? tempFolder($), $.session.root(), $.session.cwd()])
+  temp = root
+  const names = new Set([project, cwd].map(path => path.replace(/[^a-zA-Z0-9]/g, '-')))
   for (const name of names) {
-    if (await $.fs.exists(`${root}/${name}/${id}/images`)) return (folder = `${root}/${name}/${id}`)
+    if (await $.fs.exists(`${root}/${name}/${id}/images`)) return remember(name)
   }
   // A project path too long for a folder name gets a hash after it: look for the session instead.
   for (const entry of await $.fs.list(root).catch(() => [])) {
     if (entry.kind === 'dir' && (await $.fs.exists(`${root}/${entry.name}/${id}/images`))) {
-      return (folder = `${root}/${entry.name}/${id}`)
+      return remember(entry.name)
     }
   }
   return undefined
+
+  function remember (name: string) {
+    const path = `${root}/${name}/${id}`
+    if (sessionId === id) folder = path
+    return path
+  }
 }
 
-async function fileOf ($: Engine, id: number) {
+async function imageFiles ($: Engine) {
+  const files = new Map<string, string>()
   const found = await sessionFolder($)
-  if (!found) return undefined
-  const name = (await $.fs.list(`${found}/images`).catch(() => [])).find(entry => entry.name.startsWith(`${id}.`))?.name
-  return name && /^\d+\.[a-z]+$/.test(name) ? `${found}/images/${name}` : undefined
+  if (found) {
+    for (const { name } of await $.fs.list(`${found}/images`).catch(() => [])) {
+      const id = /^(\d+)\.[a-z]+$/.exec(name)?.[1]
+      if (id && !files.has(id)) files.set(id, `${found}/images/${name}`)
+    }
+  }
+  return files
+}
+
+// Pasted together, the images share one directory lookup. A retry must see newly written files.
+async function fileOf ($: Engine, id: number) {
+  const pending = listing ??= imageFiles($)
+  try {
+    return (await pending).get(String(id))
+  } finally {
+    if (listing === pending) listing = undefined
+  }
 }
 
 /** Runs the first converter that works here, and remembers it. */
@@ -235,11 +275,19 @@ function shrink (tool: Tool, file: string, out: string, format: 'bmp' | 'png', s
 }
 
 /** Makes the mod's cache folder. */
-async function makeFolder ($: Engine, path: string) {
-  if (madeFolder === path) return
+async function createFolder ($: Engine, path: string) {
   if ((await platformOf($)) !== 'windows') await $.process.run(['mkdir', '-p', path])
   else await $.process.run(powershell('New-Item -ItemType Directory -Force -Path $env:IMAGE_PREVIEW_OUT | Out-Null'), { env: { IMAGE_PREVIEW_OUT: path } })
-  madeFolder = path
+}
+
+function makeFolder ($: Engine, path: string) {
+  if (making?.path === path) return making.done
+  const done = createFolder($, path).catch(error => {
+    if (making?.done === done) making = undefined
+    throw error
+  })
+  making = { path, done }
+  return done
 }
 
 async function decode ($: Engine, file: string, out: string): Promise<Pixels> {
@@ -265,7 +313,7 @@ async function viewOf ($: Engine, file: string, out: string) {
 /** Reads image `id` once: its file, then its pixels, shrunk; the drawings that wait on it redraw. */
 async function load ($: Engine, id: number) {
   if (thumbs.has(id) || loading.has(id) || failed.has(id)) return
-  const loadingIn = sessionId
+  const loadingIn = loading
   loading.add(id)
   let picture: Picture
   try {
@@ -273,33 +321,36 @@ async function load ($: Engine, id: number) {
     let file = await fileOf($, id)
     for (let tries = 0; !file && tries < WAIT_TRIES; tries++) {
       await $.clock.sleep(WAIT_MS)
+      if (loading !== loadingIn) return
       file = await fileOf($, id)
     }
+    if (loading !== loadingIn) return
     if (!file) throw new Error(NOT_STORED)
 
     const cache = `${await sessionFolder($)}/image-preview`
     await makeFolder($, cache)
     const pixels = await decode($, file, `${cache}/${id}.bmp`)
+    if (loading !== loadingIn) return
     let png: string | undefined
     if (graphics === 'file') png = await pngOf($, file, `${cache}/${id}.png`)
     if (graphics === 'bytes') {
       const view = await viewOf($, file, `${cache}/${id}.view.png`)
-      if (view) {
+      if (view && loading === loadingIn) {
         views.set(id, view)
         png = `${cache}/${id}.view.png`
       }
     }
     const { size } = await $.fs.stat(file)
-    if (sessionId === loadingIn) thumbs.set(id, pixels)
+    if (loading === loadingIn) thumbs.set(id, pixels)
     const format = file.slice(file.lastIndexOf('.') + 1)
     picture = { file, format, bytes: size, width: pixels.width, height: pixels.height, ...(png && { png }) }
   } catch (error) {
-    if (sessionId === loadingIn) failed.add(id)
+    if (loading === loadingIn) failed.add(id)
     picture = { error: error instanceof Error ? error.message : String(error) }
   } finally {
-    loading.delete(id)
+    loadingIn.delete(id)
   }
-  if (sessionId !== loadingIn) return
+  if (loading !== loadingIn) return
   // Read in the background: a module unloaded meanwhile has no state to write to.
   await update($, pictures, all => ({ ...all, [id]: picture })).catch(() => undefined)
 }
@@ -313,14 +364,29 @@ async function fileFor ($: Engine, id: number) {
 async function openImage ($: Engine, id: number) {
   const file = await fileFor($, id)
   if (!file) return
-  if (await wslOf($)) {
-    const path = (await $.process.run(['wslpath', '-w', file]).catch(() => undefined))?.stdout.trim()
-    if (path) await $.process.run(['explorer.exe', path]).catch(() => undefined)
+  const system = await platformOf($)
+  // On Windows, and under WSL, the file is handed to its app by the shell: `explorer <file>` would
+  // leave a new Explorer process behind (`/factory,…`, ~170 MB) on every click. Under WSL the path
+  // crosses over in its Windows form.
+  if (system === 'windows' || (await wslOf($))) {
+    const { argv, env } = await crossing($, { argv: powershell(OPEN_FILE), env: { IMAGE_PREVIEW_FILE: system === 'windows' ? file.replaceAll('/', '\\') : file } })
+    await $.process.run(argv, env && { env }).catch(() => undefined)
     return
   }
-  const system = await platformOf($)
-  const argv = system === 'macos' ? ['open', '-a', 'Preview', file] : system === 'windows' ? ['explorer', file.replaceAll('/', '\\')] : ['xdg-open', file]
+  const argv = system === 'macos' ? ['open', '-a', 'Preview', file] : ['xdg-open', file]
   await $.process.run(argv).catch(() => undefined)
+}
+
+/** The system whose program shows a card in a window of its own here, if any can. */
+async function windowSystem ($: Engine): Promise<Platform | undefined> {
+  // Under WSL the window is Windows', by the pointer: not WSLg's, which cannot tell where it is.
+  if (await wslOf($)) return 'windows'
+  const system = await platformOf($)
+  if (system === 'macos' || system === 'windows') return system
+  if (system !== 'linux' || !(await $.env.get('DISPLAY'))) return undefined
+  // Isolated (-I), here and for the window: Python must not import from the folder the session is in.
+  const tk = await $.process.run(['python3', '-I', '-c', 'import tkinter']).catch(() => undefined)
+  return tk?.exitCode === 0 ? 'linux' : undefined
 }
 
 /** The program that shows image `id` in a window of its own here, and what it is told. */
@@ -337,7 +403,7 @@ async function windowCommand ($: Engine, id: number): Promise<Command | undefine
     await makeFolder($, cache)
     if (!(await convert($, name => shrink(name, file, out, 'png', `${WINDOW_SIZE}>`)))) return undefined
   }
-  return { argv: ['python3', '-c', LINUX], env: { ...env, IMAGE_PREVIEW_FILE: out } }
+  return { argv: ['python3', '-I', '-c', LINUX], env: { ...env, IMAGE_PREVIEW_FILE: out } }
 }
 
 /**
@@ -376,6 +442,14 @@ function closeWindow () {
   window = undefined
 }
 
+/** What the terminal is sent to draw image `id` itself: the PNG's name or its bytes; none for cells. */
+function sourceOf (picture: Exclude<Picture, { error: string }>, id: number): ImageSource | undefined {
+  if (!picture.png) return undefined
+  if (graphics === 'file') return { file: picture.png, format: 'png' }
+  const view = views.get(id)
+  return graphics === 'bytes' && view ? { png: view } : undefined
+}
+
 /**
  * The picture of image `id` in a bordered card, as large as the bounds allow, its caption under it.
  * It floats over the transcript, which shows through any cell it leaves unwritten: every line is
@@ -389,12 +463,13 @@ function card ({ Box, Image, Raster, Text }: Ui, all: Record<string, Picture>, i
   if ('error' in picture) return line(`${label} no preview: ${picture.error}`, bounds.columns)
 
   const { columns, rows } = fit(picture.width, picture.height, bounds.columns - CARD_COLUMNS, bounds.rows - CARD_ROWS)
-  const view = views.get(id)
-  const source = !picture.png ? undefined : graphics === 'file' ? { file: picture.png, format: 'png' as const } : view && { png: view }
+  const source = sourceOf(picture, id)
   const key = `${id}:${columns}x${rows}`
   let painted = cells.get(key)
   if (!source && painted === undefined) {
     painted = toCells(thumbs.get(id)!, columns, rows)
+    // A resize produces a new raster. Keep recent sizes without retaining every drag step.
+    if (cells.size >= 32) cells.delete(cells.keys().next().value!)
     cells.set(key, painted)
   }
   const caption = `${label} ${picture.format.toUpperCase()} · ${sizeOf(picture.bytes)}`
@@ -450,6 +525,64 @@ const isFromPrompt = (now: Shown) => /\/(sent|token):/.test(now.target)
 
 /** Where the card a target opened goes: a target is `<site>/<chip key>`, the site a sent prompt's for its chips. */
 const placeFor = (id: number, target: string) => placeOf(id, target, /\/chip:/.test(target) ? undefined : target.slice(0, target.indexOf('/')))
+
+/**
+ * Asks whether the terminal draws the picture of the card just drawn under `requestId`: sent to
+ * it again, the surface takes it, or says the Image draws its `alt` there. A terminal that cannot
+ * read the file (one in a sandbox, with a /tmp of its own, as Ghostty in a Flatpak) or that draws
+ * no picture at all steps down, till it draws one. Asked once a session, one card at a time.
+ */
+async function check ($: Engine, requestId: string, id: number) {
+  if (isDrawing || isChecking || graphics === 'none') return
+  isChecking = true
+  try {
+    for (let tries = 0; tries < CHECK_TRIES; tries++) {
+      // The card is there once its drawing is.
+      await $.clock.sleep(CHECK_MS)
+      const [now, all] = await Promise.all([read($, shown), read($, pictures)])
+      const picture = all[id]
+      const source = now?.id === id && now.edge !== 'window' && picture && !('error' in picture) ? sourceOf(picture, id) : undefined
+      if (!source) return
+      const { deny } = await $.ui.blit({ requestId, key: `image-${id}`, source })
+      if (deny === undefined) {
+        isDrawing = true
+        return
+      }
+      // Not drawn yet, or the terminal not yet asked whether it reads files: asked again.
+      if (!/\balt\b/.test(deny)) continue
+      $.ui.log(`image-preview: the terminal does not draw the ${'file' in source ? 'file' : 'bytes'} (${deny.slice(0, 300)})`, { to: 'debug' })
+      await stepDown($)
+      tries = 0
+    }
+  } finally {
+    isChecking = false
+  }
+}
+
+/**
+ * One step down from what the terminal does not draw: from the PNG's name to its bytes, which a
+ * terminal that cannot read the file still draws; from the bytes to a window of its own, or cells.
+ */
+async function stepDown ($: Engine) {
+  if (graphics === 'file') {
+    graphics = 'bytes'
+    const cache = `${await sessionFolder($)}/image-preview`
+    const sent: Record<string, Picture> = {}
+    for (const [key, picture] of Object.entries(await read($, pictures))) {
+      if ('error' in picture) continue
+      const out = `${cache}/${key}.view.png`
+      const view = await viewOf($, picture.file, out).catch(() => undefined)
+      if (view) views.set(Number(key), view)
+      sent[key] = view ? { ...picture, png: out } : picture
+    }
+    await update($, pictures, all => ({ ...all, ...sent }))
+    return
+  }
+  graphics = 'none'
+  windowing = canWindow ? await windowSystem($) : undefined
+  $.ui.invalidate('ui.render')
+  await change($, now => (now && now.edge !== 'window' ? placeFor(now.id, now.target) : now))
+}
 
 /** Notes a transcript row, and which of its rows show: before anything is awaited, so in the transcript's order. */
 function note (e: Row) {
@@ -575,6 +708,7 @@ async function float ($: Engine, e: Row, drawn: RenderElement, overlays: RenderE
         {card(ui, await read($, pictures), now.id, bounds)}
       </Box>
     )
+    void check($, e.requestId, now.id).catch(() => undefined)
   }
   return (
     <Box flexDirection="column">
@@ -602,31 +736,27 @@ export const register: Register = (on, options) => {
     poll?.cancel()
     poll = undefined
     const result = await next(e)
-    const [program, term, kittyWindow, forceImages, sshConnection, sshTty] = await Promise.all([
+    const [program, term, kittyWindow, forceImages, sshConnection, sshTty, herdr, herdrApp] = await Promise.all([
       $.env.get('TERM_PROGRAM'),
       $.env.get('TERM'),
       $.env.get('KITTY_WINDOW_ID'),
       $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES'),
       $.env.get('SSH_CONNECTION'),
-      $.env.get('SSH_TTY')
+      $.env.get('SSH_TTY'),
+      $.env.get('HERDR_ENV'),
+      $.env.get('HC_TERMINAL_ID')
     ])
-    const isNative = program === 'ghostty' || term === 'xterm-ghostty' || term === 'xterm-kitty' || kittyWindow !== undefined
+    // Herdr, in a terminal or as an app, says it is Ghostty but draws no picture: only its label.
+    const isHerdr = herdr !== undefined || herdrApp !== undefined
+    const isNative = !isHerdr && (program === 'ghostty' || term === 'xterm-ghostty' || term === 'xterm-kitty' || kittyWindow !== undefined)
     const isForced = /^(1|true|yes|on)$/i.test(forceImages ?? '')
     graphics = isNative ? 'file' : isForced ? 'bytes' : 'none'
+    isDrawing = false
     // Where the terminal cannot draw the picture itself, a card opens in a window of its own, by
     // the pointer, on the desktop the session runs on: not over SSH, where that is another machine's.
-    windowing = undefined
     const isRemote = sshConnection !== undefined || sshTty !== undefined
-    if (options.window !== false && graphics === 'none' && e.isInteractive && !isRemote) {
-      const system = await platformOf($)
-      if (system === 'macos' || system === 'windows') windowing = system
-      // Under WSL the window is Windows', by the pointer: not WSLg's, which cannot tell where it is.
-      if (await wslOf($)) windowing = 'windows'
-      else if (system === 'linux' && (await $.env.get('DISPLAY'))) {
-        const tk = await $.process.run(['python3', '-c', 'import tkinter']).catch(() => undefined)
-        if (tk?.exitCode === 0) windowing = 'linux'
-      }
-    }
+    canWindow = options.window !== false && e.isInteractive && !isRemote
+    windowing = canWindow && graphics === 'none' ? await windowSystem($) : undefined
     // A reload starts with an empty cache: read again what is in the box.
     await follow($)
     const [initialDraft, initialShown, box] = await Promise.all([read($, draft), read($, shown), $.prompt.read()])
@@ -642,9 +772,13 @@ export const register: Register = (on, options) => {
     return result
   })
 
+  // A /clear or a /resume goes on in this process with no session.start after it: the box is still
+  // looked at, and the next look finds the new session (see follow).
   on('session.end', ($, e, next) => {
-    poll?.cancel()
-    poll = undefined
+    if (e.reason !== 'clear' && e.reason !== 'resume') {
+      poll?.cancel()
+      poll = undefined
+    }
     closeWindow()
     return next(e)
   })
@@ -715,7 +849,7 @@ export const register: Register = (on, options) => {
     // The rows the engine lists the images in take the pointer but not a click, which stays the
     // engine's: a click opens an image from its `[Image #N]` in the prompt's first line, where the
     // place of each can be told (before the line wraps, after text one cell a character).
-    const line = e.props.text.split('\n')[0]!
+    const line = e.props.text.split('\n', 1)[0]!
     const width = (e.viewport?.columns ?? 80) - 1
     const placed = new Set<number>()
     for (const match of line.matchAll(TOKEN)) {
@@ -748,8 +882,10 @@ export const register: Register = (on, options) => {
     const below: RenderElement = await next(e)
     const bounds = {
       columns: Math.max(8, Math.min(MAX_COLUMNS, e.props.bodyColumns)),
-      rows: Math.max(4, Math.min(MAX_ROWS, e.props.maxRows - 1))
+      // Without the row the band keeps for its `n more`, under which the chips would be hidden.
+      rows: Math.max(4, Math.min(MAX_ROWS, e.props.maxRows - 1, e.props.scroll.bodyRows - 1))
     }
+    if (inBand !== undefined) void check($, e.requestId, inBand).catch(() => undefined)
     return (
       <Box flexDirection="column">
         {below}
@@ -762,5 +898,14 @@ export const register: Register = (on, options) => {
         )}
       </Box>
     )
+  })
+
+  // A band taller than its room shows its first rows and hides the rest under `n more`. The chips
+  // are there to be hovered, so their row goes first, whatever other mods draw.
+  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
+    const { rows } = e.props
+    const at = rows.findIndex(row => row.plugin === 'image-preview' || row.plugin.startsWith('image-preview@'))
+    if (at < 1) return next(e)
+    return next({ ...e, props: { ...e.props, rows: [rows[at]!, ...rows.filter((_, i) => i !== at)] } })
   })
 }

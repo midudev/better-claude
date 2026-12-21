@@ -49,7 +49,8 @@ export function plain (markdown: string) {
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/^\s{0,3}(#{1,6}|[-*+•]|\d+[.)]|>)\s+/gm, '')
-    .replace(/[\w.@~-]*\/[\w.@~/-]*[\w@~/-]/g, word => (isPath(word) ? fileName(word) : word))
+    // From a word's start only: a long one with no slash is not gone over again from each letter.
+    .replace(/(?<![\w.@~-])[\w.@~-]*\/[\w.@~/-]*[\w@~/-]/g, word => (isPath(word) ? fileName(word) : word))
     .replace(HASH, ' ')
     .replace(/\(\s*\)/g, ' ')
     .replace(/[*_~|#>]+/g, ' ')

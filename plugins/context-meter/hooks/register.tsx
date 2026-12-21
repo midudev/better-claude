@@ -44,10 +44,20 @@ async function sync ($: EngineInterface, context: SessionContextUsage, canCount:
   }
 }
 
+async function begin ($: EngineInterface) {
+  const { context } = await $.session.usage()
+  if (context.percent === undefined) await update($, percent, () => null)
+  else await sync($, context, false)
+  // A resume or a rewind changes the fill without a measurement, so the meter reads the figure
+  // again (the plain call is free) and counts when the engine has none.
+  timer = $.clock.every(SYNC_MS, async () => { await sync($, (await $.session.usage()).context, true) })
+}
+
 export const register: Register = (on, options) => {
   const warnAt = typeof options.warnAt === 'number' ? options.warnAt : 50
   const dangerAt = typeof options.dangerAt === 'number' ? options.dangerAt : 75
   const colorFor = (value: number) => (value >= dangerAt ? 'error' : value >= warnAt ? 'warning' : undefined)
+  let interactive = true
   isCounting = false
   lastFill = null
   timer?.cancel()
@@ -55,24 +65,35 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     timer?.cancel()
+    timer = undefined
     isCounting = false
     lastFill = null
-    await update($, percent, () => null)
-    await sync($, (await $.session.usage()).context, false)
-    // A resume or a rewind changes the fill without a measurement, so the meter reads the figure
-    // again (the plain call is free) and counts when the engine has none.
-    timer = $.clock.every(SYNC_MS, async () => { await sync($, (await $.session.usage()).context, true) })
+    interactive = e.isInteractive || e.surface != null
+    if (interactive) await begin($)
     return next(e)
   })
 
+  // A headless SDK session can acquire its first display later.
+  on('session.attach', async ($, e, next) => {
+    if (!interactive) {
+      interactive = true
+      await begin($)
+    }
+    return next(e)
+  })
+
+  // A /clear or a /resume goes on in this process with no session.start after it: the checks go
+  // on, and the new conversation, which holds no fill yet, is shown its own at the next one.
   on('session.end', ($, e, next) => {
+    lastFill = null
+    if (e.reason === 'clear' || e.reason === 'resume') return next(e)
     timer?.cancel()
     timer = undefined
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    if (e.changed.includes('context')) await sync($, e.context, true)
+    if (interactive && e.changed.includes('context')) await sync($, e.context, true)
     return next(e)
   })
 

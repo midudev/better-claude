@@ -1,9 +1,10 @@
 // Mod tests, run against the engine itself: `claude plugin test .`
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, RenderElement } from 'claude-code'
+import type { ImageSource, On, RenderElement } from 'claude-code'
 
 import { fit, parseBmp, toCells } from './pixels'
+import { OPEN_FILE, powershell } from './window'
 
 const FOLDER = '/tmp/claude-501/-project-app/s-1'
 const RED = 0xff0000
@@ -45,7 +46,7 @@ const posix = (path: string) => path.replace(/^[A-Za-z]:(?=[\\/])/, '').replaceA
  */
 function world (
   on: On,
-  { files = { '1.png': 300 * 1024 }, draft = '', env = {}, window = 'shown', system = 'Darwin', temp = '/tmp/claude-501', missing = [] }: { files?: Record<string, number>; draft?: string; env?: Record<string, string>; window?: 'shown' | 'error'; system?: string; temp?: string; missing?: string[] } = {}
+  { files = { '1.png': 300 * 1024 }, draft = '', env = {}, window = 'shown', system = 'Darwin', temp = '/tmp/claude-501', missing = [], deny = () => undefined }: { files?: Record<string, number>; draft?: string; env?: Record<string, string>; window?: 'shown' | 'error'; system?: string; temp?: string; missing?: string[]; deny?: (source: ImageSource) => string | undefined } = {}
 ) {
   const folder = `${temp}/-project-app/s-1`
   const box = { text: draft }
@@ -58,6 +59,7 @@ function world (
   // What `wslpath -w` prints for a path of the WSL distro.
   const windowsPath = (path: string) => `\\\\wsl.localhost\\Ubuntu${path.replaceAll('/', '\\')}`
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: session.id }))
   on('session.root', () => ({ value: '/project/app' }))
   on('session.cwd', () => ({ value: '/project/app' }))
@@ -69,11 +71,12 @@ function world (
     return { value: { exitCode: missing.includes(e.argv[0]!) ? 127 : 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('fs.exists', ($, e) => ({ value: posix(e.path) === `${temp}/-project-app/${session.id}/images` && session.id === 's-1' }))
-  on('fs.list', ($, e) => ({
-    value: posix(e.path) === `${folder}/images`
-      ? Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false }))
-      : []
-  }))
+  const listings: string[] = []
+  on('fs.list', ($, e) => {
+    listings.push(posix(e.path))
+    if (posix(e.path) !== `${folder}/images`) return { value: [] }
+    return { value: Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false })) }
+  })
   on('fs.stat', ($, e) => ({ value: { kind: 'file' as const, size: files[posix(e.path).split('/').pop()!] ?? 0, mtimeMs: 0, isLink: false } }))
   on('fs.read', ($, e) => ({ value: { base64: posix(e.path).endsWith('.png') ? PNG : bmp([[RED, RED], [BLUE, BLUE]]).toBase64() } }))
   on('prompt.submit', ($, e) => ({ text: e.text }))
@@ -100,7 +103,15 @@ function world (
     const { Box } = $.ui.resolve(e)
     return <Box key="engine" />
   })
-  return { clock, runs, runEnvs, box, session, windows }
+  // A picture sent again to the terminal: taken, or why not (the Image drawing its alt there).
+  const blits: ImageSource[] = []
+  on('ui.blit', ($, e) => {
+    if (!('source' in e)) return { value: {} }
+    blits.push(e.source)
+    const denied = deny(e.source)
+    return { value: denied === undefined ? {} : { deny: denied } }
+  })
+  return { clock, runs, runEnvs, box, session, windows, blits, listings }
 }
 
 type Drawn = RenderElement & { children?: Drawn[]; props?: { key?: string } }
@@ -121,7 +132,7 @@ function keyed (tree: RenderElement, key: string): Drawn | undefined {
 // The cards drawn in the terminal, not in a window of their own.
 const cells = { options: { window: false } }
 
-const BAND = { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
 const SCREEN = { columns: 120, rows: 40, isFullscreen: true }
 type Shown = { first: number; last: number; of: number } | null
 
@@ -206,6 +217,21 @@ test('a pasted image gets a chip above the prompt, its card shown while the poin
   expect(await ui.find({ key: 'image-1' })).toBeUndefined()
 })
 
+test('a batch shares directory work, but retries see images written later', cells, async ($, on) => {
+  const files: Record<string, number> = { '1.png': 10, '2.jpg': 20 }
+  const w = world(on, { draft: '[Image #1] [Image #2] [Image #3]', files })
+  await startSession($)
+  await w.clock.settle()
+  expect(w.listings).toEqual([`${FOLDER}/images`])
+  files['3.png'] = 30
+  await w.clock.advance(200)
+  expect(w.listings).toHaveLength(2)
+  expect(w.runs.filter(argv => argv[0] === 'mkdir')).toHaveLength(1)
+  expect(w.runs.filter(argv => argv[0] === 'sips').map(argv => argv[6]).sort()).toEqual(
+    ['1.png', '2.jpg', '3.png'].map(file => `${FOLDER}/images/${file}`)
+  )
+})
+
 test('an image pasted while the session runs shows within half a second', cells, async ($, on) => {
   const w = world(on)
   await startSession($)
@@ -287,6 +313,7 @@ test('after /clear the new session reads its images again', cells, async ($, on)
   await point(ui, 'chip:1')
   expect(await ui.find({ type: 'Text', text: /\[Image #1\] PNG/ })).toBeDefined()
 
+  await $.session.end({ reason: 'clear', sessionId: 's-1', resume: { id: 's-1' } })
   w.session.id = 's-2'
   await w.clock.advance(5000)
   expect(await ui.find({ key: 'image-1' })).toBeUndefined()
@@ -417,6 +444,63 @@ test('told the terminal draws pictures, the card sends it the picture as PNG byt
   expect(w.runs).toContainEqual(['sips', '-s', 'format', 'png', '-Z', '1024', `${FOLDER}/images/1.png`, '--out', `${FOLDER}/image-preview/1.view.png`])
 })
 
+// What the engine says of an Image whose terminal cannot read the file, or draws no picture at all.
+const NO_FILES = 'the Image draws its alt here: this terminal cannot read files on this machine (probe: no answer); a { file } or { shm } source shows nothing, bytes still draw'
+const NO_PICTURES = 'the Image draws its alt here: the terminal draws neither kitty placeholder images (env: terminal=ghostty) nor iTerm2 inline images (env: terminal=ghostty)'
+
+test('in Ghostty the card has the terminal read the picture\'s file, and asks it once whether it drew it', cells, async ($, on) => {
+  const w = world(on, { draft: '[Image #1]', env: { TERM_PROGRAM: 'ghostty' } })
+  await startSession($)
+  await w.clock.settle()
+  const ui = await band($)
+  await point(ui, 'chip:1')
+  expect(await ui.find({ key: 'image-1' })).toMatchObject({ type: 'Image', props: { source: { file: `${FOLDER}/images/1.png`, format: 'png' } } })
+  await w.clock.advance(100)
+  expect(w.blits).toEqual([{ file: `${FOLDER}/images/1.png`, format: 'png' }])
+
+  await point(ui, 'chip:1', 'leave')
+  await point(ui, 'chip:1')
+  await w.clock.advance(300)
+  expect(w.blits).toHaveLength(1)
+})
+
+test('a terminal that cannot read the picture\'s file (Ghostty in a Flatpak) is sent its bytes', cells, async ($, on) => {
+  const w = world(on, { draft: '[Image #1]', system: 'Linux', env: { TERM_PROGRAM: 'ghostty', TERM: 'xterm-256color' }, deny: source => ('file' in source ? NO_FILES : undefined) })
+  await startSession($)
+  await w.clock.settle()
+  const ui = await band($)
+  await point(ui, 'chip:1')
+  await w.clock.advance(100)
+  expect(w.runs).toContainEqual(['magick', `${FOLDER}/images/1.png`, '-resize', '1024x1024>', `PNG:${FOLDER}/image-preview/1.view.png`])
+  expect(await ui.find({ key: 'image-1' })).toMatchObject({ type: 'Image', props: { source: { png: PNG } } })
+  await w.clock.advance(100)
+  expect(w.blits).toEqual([{ file: `${FOLDER}/images/1.png`, format: 'png' }, { png: PNG }])
+})
+
+test('a terminal that draws no picture it is sent has the card open in a window of its own', async ($, on) => {
+  const w = world(on, { draft: '[Image #1]', system: 'Linux', env: { TERM_PROGRAM: 'ghostty', DISPLAY: ':0' }, deny: () => NO_PICTURES })
+  await startSession($)
+  await w.clock.settle()
+  const ui = await band($)
+  await point(ui, 'chip:1')
+  await w.clock.advance(300)
+  expect(w.blits.map(source => Object.keys(source)[0])).toEqual(['file', 'png'])
+  expect(w.windows).toHaveLength(1)
+  expect(w.windows[0]!.env.IMAGE_PREVIEW_FILE).toBe(`${FOLDER}/image-preview/1.window.png`)
+  expect(await ui.find({ key: 'image-1' })).toBeUndefined()
+})
+
+test('without the window, a terminal that draws no picture it is sent gets the card in cells', cells, async ($, on) => {
+  const w = world(on, { draft: '[Image #1]', env: { TERM_PROGRAM: 'ghostty' }, deny: () => NO_PICTURES })
+  await startSession($)
+  await w.clock.settle()
+  const ui = await band($)
+  await point(ui, 'chip:1')
+  await w.clock.advance(300)
+  expect(w.windows).toHaveLength(0)
+  expect(await ui.find({ key: 'image-1' })).toMatchObject({ type: 'Raster' })
+})
+
 test('moving from one listed image to the next opens the next card, the leave and the enter in either order', cells, async ($, on) => {
   const w = world(on, { files: { '1.png': 2048, '2.png': 2048 } })
   await running($, w.clock)
@@ -516,6 +600,38 @@ test('where the terminal cannot draw the picture, the card opens in a window of 
   expect(w.windows[0]!.isEnded).toBe(true)
 })
 
+for (const variable of ['HC_TERMINAL_ID', 'HERDR_ENV']) {
+  test(`inside Herdr (${variable}), which says it is Ghostty but draws no picture, the card opens in a window`, async ($, on) => {
+    const w = world(on, { draft: '[Image #1]', env: { TERM_PROGRAM: 'ghostty', TERM: 'xterm-ghostty', [variable]: '1' } })
+    await startSession($)
+    await w.clock.settle()
+    const ui = await band($)
+    await point(ui, 'chip:1')
+    await w.clock.advance(100)
+    expect(w.windows).toHaveLength(1)
+    expect(await ui.find({ key: 'image-1' })).toBeUndefined()
+  })
+}
+
+test('the chips go first in the band, where a short window does not hide them; without them it is left as it was', async ($, on) => {
+  world(on)
+  const order: string[][] = []
+  on('ui.render', { component: 'AbovePromptList' }, ($, e) => {
+    order.push(e.props.rows.map(row => row.plugin))
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const list = (plugins: string[]) => $.ui.mount({
+    plugin: 'image-preview',
+    surface: 'terminal',
+    component: 'AbovePromptList',
+    props: { ...BAND, rows: plugins.map(plugin => ({ plugin, tree: { type: 'Text', props: {}, children: [plugin] } as unknown as RenderElement })) }
+  })
+  await list(['context-meter', 'image-preview', 'after'])
+  await list(['context-meter', 'after'])
+  expect(order).toEqual([['image-preview', 'context-meter', 'after'], ['context-meter', 'after']])
+})
+
 test('moving from one image to the next ends the first window and opens the next', async ($, on) => {
   const w = world(on, { draft: '[Image #1] [Image #2]', files: { '1.png': 2048, '2.png': 2048 } })
   await startSession($)
@@ -560,9 +676,9 @@ test('on Linux with a display and Tk, the window is Tk\'s, showing the picture s
   await w.clock.settle()
   await point(await band($), 'chip:1')
   await w.clock.advance(100)
-  expect(w.runs).toContainEqual(['python3', '-c', 'import tkinter'])
+  expect(w.runs).toContainEqual(['python3', '-I', '-c', 'import tkinter'])
   expect(w.runs).toContainEqual(['magick', `${FOLDER}/images/1.png`, '-resize', '800x800>', `PNG:${FOLDER}/image-preview/1.window.png`])
-  expect(w.windows[0]!.argv.slice(0, 2)).toEqual(['python3', '-c'])
+  expect(w.windows[0]!.argv.slice(0, 3)).toEqual(['python3', '-I', '-c'])
   expect(w.windows[0]!.env.IMAGE_PREVIEW_FILE).toBe(`${FOLDER}/image-preview/1.window.png`)
 })
 
@@ -609,7 +725,12 @@ test('on Windows a click opens the image in its own viewer', async ($, on) => {
   await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left', in: 'chip:1' })
   await ui.pointer({ type: 'up', x: 2, y: 0, button: 'left', in: 'chip:1' })
   await w.clock.settle()
-  expect(w.runs).toContainEqual(['explorer', '\\Users\\me\\AppData\\Local\\Temp\\claude\\-project-app\\s-1\\images\\1.png'])
+  // Through the shell, never a new Explorer: `explorer <file>` leaves its process behind.
+  expect(w.runs.some(argv => /^explorer/i.test(argv[0]!))).toBe(false)
+  expect(OPEN_FILE).toBe('Invoke-Item -LiteralPath $env:IMAGE_PREVIEW_FILE')
+  const at = w.runs.findIndex(argv => argv.join(' ') === powershell(OPEN_FILE).join(' '))
+  expect(at).toBeGreaterThanOrEqual(0)
+  expect(w.runEnvs[at]).toEqual({ IMAGE_PREVIEW_FILE: '\\Users\\me\\AppData\\Local\\Temp\\claude\\-project-app\\s-1\\images\\1.png' })
 })
 
 // Under WSL the session is Linux, but the desktop, the pointer and the viewer are Windows'.
@@ -624,7 +745,7 @@ test('under WSL the window is Windows\' PowerShell, its variables crossing over 
   expect(w.windows[0]!.argv.slice(0, 6)).toEqual(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand'])
   expect(w.windows[0]!.env.IMAGE_PREVIEW_FILE).toBe(`${FOLDER}/images/1.png`)
   expect(w.windows[0]!.env.WSLENV).toBe('WT_SESSION:IMAGE_PREVIEW_FILE/p:IMAGE_PREVIEW_SIZE:IMAGE_PREVIEW_LIFE')
-  expect(w.runs).not.toContainEqual(['python3', '-c', 'import tkinter'])
+  expect(w.runs).not.toContainEqual(['python3', '-I', '-c', 'import tkinter'])
 })
 
 test('under WSL without ImageMagick, Windows\' PowerShell shrinks the picture for the terminal', cells, async ($, on) => {
@@ -639,7 +760,7 @@ test('under WSL without ImageMagick, Windows\' PowerShell shrinks the picture fo
   expect(await ui.find({ key: 'image-1' })).toMatchObject({ type: 'Raster' })
 })
 
-test('under WSL a click opens the image in Windows\' viewer', async ($, on) => {
+test('under WSL a click opens the image in Windows\' viewer, through powershell.exe, never a new Explorer', async ($, on) => {
   const w = world(on, { draft: '[Image #1]', system: 'Linux', env: WSL })
   await startSession($)
   await w.clock.settle()
@@ -647,6 +768,44 @@ test('under WSL a click opens the image in Windows\' viewer', async ($, on) => {
   await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left', in: 'chip:1' })
   await ui.pointer({ type: 'up', x: 2, y: 0, button: 'left', in: 'chip:1' })
   await w.clock.settle()
-  expect(w.runs).toContainEqual(['explorer.exe', '\\\\wsl.localhost\\Ubuntu\\tmp\\claude-501\\-project-app\\s-1\\images\\1.png'])
+  expect(w.runs.some(argv => /^explorer/i.test(argv[0]!))).toBe(false)
+  // The path crosses over in its Windows form (`/p`), as WSL turns it.
+  const at = w.runs.findIndex(argv => argv.join(' ') === ['powershell.exe', ...powershell(OPEN_FILE).slice(1)].join(' '))
+  expect(at).toBeGreaterThanOrEqual(0)
+  expect(w.runEnvs[at]).toEqual({ IMAGE_PREVIEW_FILE: `${FOLDER}/images/1.png`, WSLENV: 'WT_SESSION:IMAGE_PREVIEW_FILE/p' })
   expect(w.runs.some(argv => argv[0] === 'xdg-open')).toBe(false)
+})
+
+test('32-bit BGRA retains partial alpha and treats a wholly unused alpha channel as opaque', () => {
+  const bytes = bmp([[RED, BLUE]])
+  new DataView(bytes.buffer).setUint16(28, 32, true)
+  bytes.set([0, 0, 255, 0, 255, 0, 0, 128], 54)
+  expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 0, 0, 0, 255, 128])
+  bytes[61] = 0
+  expect([...parseBmp(bytes).data]).toEqual([255, 0, 0, 255, 0, 0, 255, 255])
+})
+
+test('an image pasted after a /clear still gets its chip: the box goes on being looked at', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await $.session.end({ reason: 'clear', sessionId: 's-1', resume: { id: 's-1' } })
+  w.session.id = 's-2'
+  w.box.text = '[Image #1]'
+  await w.clock.advance(500)
+  expect(await (await band($)).find({ key: 'chip:1' })).toBeDefined()
+})
+
+test('a BMP whose channel mask takes all 32 bits is read, not looped over forever', () => {
+  const bytes = new Uint8Array(74)
+  const view = new DataView(bytes.buffer)
+  bytes.set([0x42, 0x4d])
+  view.setUint32(10, 70, true)
+  view.setUint32(14, 56, true)
+  view.setInt32(18, 1, true)
+  view.setInt32(22, 1, true)
+  view.setUint16(28, 32, true)
+  view.setUint32(30, 3, true)
+  view.setUint32(54, 0xffffffff, true)
+  view.setUint32(70, 0xffffffff, true)
+  expect([...parseBmp(bytes).data]).toEqual([255, 255, 255, 255])
 })

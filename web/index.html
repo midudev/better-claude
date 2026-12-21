@@ -893,7 +893,7 @@
             if (bits & 1) d += `M${c * 2 + 1} ${r * 4 + 2}h1v2h-1z`
           })
         })
-        return `<svg viewBox="0 0 18 10"><path fill="rgb(215,119,87)" d="${d}"/></svg>`
+        return d
       }
 
       const clawd = $('#clawd')
@@ -901,78 +901,81 @@
       let reduce = false
       try { reduce = matchMedia('(prefers-reduced-motion: reduce)').matches } catch (e) {}
 
-      let x = 0
-      let y = 0
-      let dir = 1
-      let pauseUntil = 0
-      let last = 0
-      let pose = null
-      let range = 0
-      let frame = 0
-      const SPEED = 26 // px per second
-      // A click: he stops, jumps with his arms up and waves, then walks on.
-      let greeting = 0 // when it began, 0 when he is not greeting
-      const JUMP_MS = 420
-      const JUMP_PX = 16
-      const WAVE_MS = 190
-      const WAVES = 4
-
+      // Keep one SVG and reuse each pose. The browser moves it between poses.
+      clawd.innerHTML = '<svg viewBox="0 0 18 10"><path fill="rgb(215,119,87)"/></svg>'
+      const sprite = $('path', clawd)
+      const poses = new Map()
+      let pose
       function show (next) {
-        const key = (next.arms || '') + (next.eyes || '') + (next.feet || '')
-        if (key !== pose) { clawd.innerHTML = draw(next); pose = key }
+        const key = next.arms || next.eyes || next.feet || 'idle'
+        if (key === pose) return
+        if (!poses.has(key)) poses.set(key, draw(next))
+        sprite.setAttribute('d', poses.get(key))
+        pose = key
+      }
+      show({})
+      $$('[data-clawd]').forEach(el => el.append(clawd.firstElementChild.cloneNode(true)))
+
+      function observeVisibility (element, update) {
+        let visible = true
+        const sync = () => update(visible && !document.hidden)
+        document.addEventListener('visibilitychange', sync)
+        if ('IntersectionObserver' in window) {
+          new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync() }).observe(element)
+        } else sync()
       }
 
-      // The walk is measured once per resize, never per frame.
-      const measure = () => { range = Math.max(0, title.clientWidth - clawd.offsetWidth) }
-      measure()
-      if ('ResizeObserver' in window) new ResizeObserver(measure).observe(title)
-      else addEventListener('resize', measure)
-
-      // While he greets: the pose and height for `now`, or false once he is done.
-      function greet (now) {
-        const t = Math.max(0, now - greeting)
-        if (t < JUMP_MS) {
-          const p = t / JUMP_MS
-          y = reduce ? 0 : -4 * JUMP_PX * p * (1 - p)
-          show({ arms: 'up' })
-          return true
-        }
-        y = 0
-        const wave = Math.floor((t - JUMP_MS) / WAVE_MS)
-        if (wave < WAVES * 2) {
-          show({ arms: wave % 2 ? 'waveDown' : 'waveUp' })
-          return true
-        }
-        greeting = 0
-        return false
-      }
-
-      function tick (now) {
-        const dt = last ? Math.min(now - last, 100) / 1000 : 0
-        last = now
-
-        if (greeting && greet(now)) {
-          // Stopped where he is till the wave ends.
-        } else if (reduce) {
-          // Without motion he only greets: standing still again, the loop ends.
-          show({})
-          frame = 0
-          return
-        } else if (now < pauseUntil) {
-          // At each end: look around, then throw the arms up.
-          const left = pauseUntil - now
-          show(left > 1100 ? { eyes: dir > 0 ? 'right' : 'left' } : left > 500 ? { arms: 'up' } : {})
+      const SPEED = 26 // px per second
+      const PAUSE = 1600
+      let walk, travel = 0, poseTimer, greeting = false, inView = false
+      function step () {
+        const time = walk.currentTime || 0
+        const leg = travel + PAUSE
+        const elapsed = time % leg
+        // At each end look back, throw the arms up, then stand still.
+        if (elapsed < travel) {
+          show({ feet: Math.floor(elapsed / 180) % 2 ? 'left' : 'right' })
+          poseTimer = setTimeout(step, Math.min(180 - elapsed % 180, travel - elapsed) + 10)
         } else {
-          x += dir * SPEED * dt
-          if (x >= range || x <= 0) {
-            x = Math.min(Math.max(x, 0), range)
-            dir = -dir
-            pauseUntil = now + 1600
-          }
-          show({ feet: Math.floor(now / 180) % 2 ? 'left' : 'right' })
+          const left = leg - elapsed
+          show(left > 1100 ? { eyes: Math.floor(time / leg) % 2 ? 'right' : 'left' } : left > 500 ? { arms: 'up' } : {})
+          poseTimer = setTimeout(step, left - (left > 1100 ? 1100 : left > 500 ? 500 : 0) + 10)
         }
-        clawd.style.transform = `translate3d(${x}px, ${y}px, 0)`
-        frame = requestAnimationFrame(tick)
+      }
+
+      function syncWalk () {
+        clearTimeout(poseTimer)
+        if (!walk) return
+        if (!inView || greeting) walk.pause()
+        else { walk.play(); step() }
+      }
+
+      function measure () {
+        const range = Math.max(0, title.clientWidth - clawd.offsetWidth)
+        const duration = range / SPEED * 1000
+        if (duration === travel) return
+        const progress = (walk?.currentTime || 0) / (travel + PAUSE)
+        walk?.cancel()
+        clearTimeout(poseTimer)
+        travel = duration
+        if (!travel) { walk = undefined; return }
+        const leg = travel + PAUSE
+        const left = 'translateX(0px)'
+        const right = `translateX(${range}px)`
+        walk = clawd.animate([
+          { transform: left },
+          { transform: right, offset: travel / (2 * leg) },
+          { transform: right, offset: 0.5 },
+          { transform: left, offset: (leg + travel) / (2 * leg) },
+          { transform: left }
+        ], { duration: 2 * leg, iterations: Infinity })
+        walk.currentTime = progress * leg
+        syncWalk()
+      }
+      if (!reduce) {
+        if ('ResizeObserver' in window) new ResizeObserver(measure).observe(title)
+        else { measure(); addEventListener('resize', measure) }
+        observeVisibility(title, visible => { inView = visible; syncWalk() })
       }
 
       // The jump's sound: a short square-wave rise, as an 8-bit game's, made on the spot.
@@ -995,29 +998,32 @@
         } catch (e) {}
       }
 
-      const start = () => { if (!frame) { last = 0; frame = requestAnimationFrame(tick) } }
-      const stop = () => { cancelAnimationFrame(frame); frame = 0 }
-
       clawd.addEventListener('click', () => {
         if (greeting) return
-        greeting = performance.now()
+        greeting = true
+        syncWalk()
         chirp()
-        start()
+        show({ arms: 'up' })
+        if (!reduce) clawd.firstElementChild.animate([
+          { transform: 'translateY(0)', easing: 'ease-out' },
+          { transform: 'translateY(-16px)', easing: 'ease-in' },
+          { transform: 'translateY(0)' }
+        ], 420)
+        let wave = 0
+        function greet () {
+          if (wave < 8) {
+            show({ arms: wave++ % 2 ? 'waveDown' : 'waveUp' })
+            setTimeout(greet, 190)
+          } else {
+            greeting = false
+            show({})
+            syncWalk()
+          }
+        }
+        setTimeout(greet, 420)
       })
 
-      show({})
-      $$('[data-clawd]').forEach(el => { el.innerHTML = draw({}) })
-      if (!reduce) {
-        // Only walk while the title is on screen.
-        if ('IntersectionObserver' in window) {
-          new IntersectionObserver(([entry]) => (entry.isIntersecting ? start() : stop())).observe(title)
-        } else {
-          start()
-        }
-      }
-
-      // When the plugins last changed: the latest commit to plugins/. The last 30 are read in one API
-      // call, kept for the visit (the API allows 60 an hour), and the updates panel lists them.
+      // The header needs just one date. Fetch the full history only for the updates panel.
       const updated = $('#updated')
       const updatedAt = $('time', updated)
       const UNITS = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]]
@@ -1027,17 +1033,26 @@
         const [unit, size] = UNITS.find(([, size]) => seconds >= size) ?? []
         return unit ? relative.format(-Math.floor(seconds / size), unit) : 'just now'
       }
-      let changes
-      const changesOf = () => (changes ??= (async () => {
-        try { const kept = sessionStorage.getItem('better-claude:changes'); if (kept) return JSON.parse(kept) } catch (e) {}
-        const response = await fetch('https://api.github.com/repos/midudev/better-claude/commits?path=plugins&per_page=30')
-        if (!response.ok) throw new Error(String(response.status))
-        const list = (await response.json()).map(c => ({ sha: c.sha, date: c.commit.committer.date, message: c.commit.message, isMerge: c.parents.length > 1 }))
-        try { sessionStorage.setItem('better-claude:changes', JSON.stringify(list)) } catch (e) {}
-        return list
-      })().catch(error => { changes = undefined; throw error }))
+      const changes = new Map()
+      function changesOf (count = 30) {
+        if (changes.has(count)) return changes.get(count)
+        const request = (async () => {
+          const key = 'better-claude:changes'
+          try {
+            const kept = sessionStorage.getItem(key) || (count === 1 && sessionStorage.getItem(key + ':latest'))
+            if (kept) return JSON.parse(kept)
+          } catch (e) {}
+          const response = await fetch(`https://api.github.com/repos/midudev/better-claude/commits?path=plugins&per_page=${count}`)
+          if (!response.ok) throw new Error(String(response.status))
+          const list = (await response.json()).map(c => ({ sha: c.sha, date: c.commit.committer.date, message: c.commit.message, isMerge: c.parents.length > 1 }))
+          try { sessionStorage.setItem(count === 1 ? key + ':latest' : key, JSON.stringify(list)) } catch (e) {}
+          return list
+        })().catch(error => { changes.delete(count); throw error })
+        changes.set(count, request)
+        return request
+      }
       async function showUpdated () {
-        const [latest] = await changesOf()
+        const [latest] = await changesOf(location.hash === '#updates' ? 30 : 1)
         if (!latest) return
         const date = latest.date
         const when = new Date(date)
@@ -1126,11 +1141,19 @@
       }))
       copyPrompt.addEventListener('click', () => flash(copyPrompt, promptText(), 'Copied', 'Copy failed'))
 
+      function rotateWhileVisible (element, rotate, delay) {
+        let timer
+        observeVisibility(element, visible => {
+          clearInterval(timer)
+          if (visible) timer = setInterval(rotate, delay)
+        })
+      }
+
       // Sub Meter: the 5-hour and the weekly windows take turns, as in the footer (there every 8 seconds).
       const meter = $('#sub-meter')
       const WINDOWS = [{ label: '5h', percent: 58, resets: '2h 10m' }, { label: 'week', percent: 31, resets: '3d 4h' }]
       let meterWindow = 0
-      setInterval(() => {
+      rotateWhileVisible(meter, () => {
         meterWindow = (meterWindow + 1) % WINDOWS.length
         const { label, percent, resets } = WINDOWS[meterWindow]
         const filled = Math.round(percent / 10)
@@ -1146,7 +1169,7 @@
         { text: 'context 34%', cls: 'dim' }
       ]
       let ctxIndex = 0
-      setInterval(() => {
+      rotateWhileVisible(ctxMeter, () => {
         ctxIndex = (ctxIndex + 1) % CTX_STATES.length
         ctxMeter.textContent = CTX_STATES[ctxIndex].text
         ctxMeter.className = CTX_STATES[ctxIndex].cls
@@ -1171,6 +1194,7 @@
         imageWindow.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`
       }
       function close () {
+        if (imageWindow.hidden) return
         imageWindow.hidden = true
         chip.setAttribute('aria-expanded', 'false')
       }
@@ -1225,6 +1249,7 @@
         pathWindow.style.transform = `translate(${left}px, ${top}px)`
       }
       function unpreview () {
+        if (!previewed) return
         pathWindow.hidden = true
         previewed?.setAttribute('aria-expanded', 'false')
         previewed = undefined
@@ -1237,7 +1262,7 @@
         finder.style.left = `${left}px`
         finder.style.top = `${top}px`
       }
-      const closeFinder = () => { finder.hidden = true }
+      const closeFinder = () => { if (!finder.hidden) finder.hidden = true }
       const corner = link => { const box = link.getBoundingClientRect(); return [box.left + 24, box.top] }
       pathLinks.forEach(link => {
         link.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse' && finder.hidden) preview(link, e.clientX, e.clientY) })
@@ -1478,13 +1503,17 @@
       const LOADING = note('loading<span class="cursor" aria-hidden="true"></span>')
       const failed = url => note(`Could not read it from GitHub. <a href="${url}" target="_blank" rel="noopener">Open it there</a>.`)
 
-      // The libraries load once, the first time the reader is wanted.
-      let libs
-      const loadLibs = () => (libs ??= Promise.all(LIBS.map(([src, integrity]) => new Promise((resolve, reject) => {
-        const script = document.createElement('script')
-        Object.assign(script, { src, integrity, crossOrigin: 'anonymous', onload: resolve, onerror: reject })
-        document.head.appendChild(script)
-      }))).catch(error => { libs = undefined; throw error }))
+      // Source needs only the highlighter. Share it with the docs and retry failed scripts individually.
+      const scripts = new Map()
+      function loadScript ([src, integrity]) {
+        if (!scripts.has(src)) scripts.set(src, new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+          Object.assign(script, { src, integrity, crossOrigin: 'anonymous', onload: resolve, onerror: reject })
+          document.head.appendChild(script)
+        }).catch(error => { scripts.delete(src); throw error }))
+        return scripts.get(src)
+      }
+      const loadLibs = tab => tab === 'source' ? loadScript(LIBS[2]) : Promise.all(LIBS.map(loadScript))
 
       const texts = new Map()
       function fetchText (url) {
@@ -1520,7 +1549,8 @@
         const groups = new Map()
         for (const file of files) {
           const dir = file.slice(0, file.lastIndexOf('/') + 1)
-          groups.set(dir, [...(groups.get(dir) ?? []), file])
+          if (!groups.has(dir)) groups.set(dir, [])
+          groups.get(dir).push(file)
         }
         return [...groups].map(([dir, list]) => `<div class="group">${dir ? `<p class="dir">${esc(dir)}</p>` : ''}${list.map(file =>
           `<button type="button" data-file="${esc(file)}"${dir ? ' class="nested"' : ''}${file === open ? ' aria-current="true"' : ''}><span class="in">${esc(dir)}</span>${esc(file.slice(dir.length))}</button>`
@@ -1596,6 +1626,10 @@
       let pushed = false
       let drawing = 0
       let drawnFiles = ''
+      // Reuse the last README and two highlighted files when comparing code or switching tabs.
+      // The raw files are fixed for the visit. Keep the larger DOM cache small.
+      let lastDoc
+      const highlighted = new Map()
 
       async function drawReader () {
         const token = ++drawing
@@ -1621,20 +1655,29 @@
           const url = `${BLOB}plugins/${name}/README.md`
           readerOut.href = url
           readerBody.innerHTML = LOADING
+          readerBody.scrollTop = 0
           try {
-            const [markdown] = await Promise.all([fetchText(`${RAW}plugins/${name}/README.md`), loadLibs()])
-            if (current()) readerBody.replaceChildren(docOf(name, markdown))
+            const [markdown] = await Promise.all([fetchText(`${RAW}plugins/${name}/README.md`), loadLibs(tab)])
+            if (!current()) return
+            if (lastDoc?.name !== name) lastDoc = { name, article: docOf(name, markdown) }
+            readerBody.replaceChildren(lastDoc.article)
           } catch (error) {
             if (current()) readerBody.innerHTML = failed(url)
           }
-          if (current()) readerBody.scrollTop = 0
           return
         }
         readerOut.href = `${TREE}plugins/${name}`
+        const raw = file => `${RAW}plugins/${name}/${file}`
+        // Start the usual entry point alongside the first tree request. The tree
+        // still decides which file to show, including for links to a specific file.
+        if (!tree && !reading.file) {
+          const entry = name === 'commit' ? 'commands/commit.md' : name === 'think-hard' ? 'hooks/register.ts' : 'hooks/register.tsx'
+          fetchText(raw(entry)).catch(() => {})
+        }
         let files
         try {
           if (drawnFiles !== name) readerBody.innerHTML = LOADING
-          ;[files] = await Promise.all([filesOf(name), loadLibs()])
+          ;[files] = await Promise.all([filesOf(name), loadLibs(tab)])
         } catch (error) {
           if (current()) readerBody.innerHTML = failed(`${TREE}plugins/${name}`)
           return
@@ -1645,15 +1688,32 @@
         reading.file = file
         history.replaceState({ reader: true }, '', `#${name}/source/${file}`)
         readerOut.href = `${BLOB}plugins/${name}/${file}`
-        // The list keeps where it was scrolled while the same plugin's files change.
-        const listTop = drawnFiles === name ? $('.files', readerBody)?.scrollTop ?? 0 : 0
-        readerBody.innerHTML = `<div class="src"><nav class="files" aria-label="Files">${filesHtml(files, file)}</nav><div class="code" tabindex="0" aria-label="${esc(file)}">${LOADING}</div></div>`
-        $('.files', readerBody).scrollTop = listTop
-        drawnFiles = name
+        // Keep the navigation itself, including its horizontal scroll on mobile.
+        if (drawnFiles !== name) {
+          readerBody.innerHTML = `<div class="src"><nav class="files" aria-label="Files">${filesHtml(files, file)}</nav><div class="code" tabindex="0"></div></div>`
+          drawnFiles = name
+        } else {
+          $('.code', readerBody).scrollTo(0, 0)
+          $('.files [aria-current]', readerBody)?.removeAttribute('aria-current')
+          $$('.files button', readerBody).find(button => button.dataset.file === file)?.setAttribute('aria-current', 'true')
+        }
         const code = $('.code', readerBody)
+        code.setAttribute('aria-label', file)
+        const url = raw(file)
+        const cached = highlighted.get(url)
+        if (cached) {
+          highlighted.delete(url)
+          highlighted.set(url, cached)
+          code.replaceChildren(cached)
+          return
+        }
+        code.innerHTML = LOADING
         try {
-          const text = await fetchText(`${RAW}plugins/${name}/${file}`)
-          if (current()) code.innerHTML = codeHtml(text, file)
+          const text = await fetchText(url)
+          if (!current()) return
+          code.innerHTML = codeHtml(text, file)
+          if (highlighted.size === 2) highlighted.delete(highlighted.keys().next().value)
+          highlighted.set(url, code.firstElementChild)
         } catch (error) {
           if (current()) code.innerHTML = failed(`${BLOB}plugins/${name}/${file}`)
         }
@@ -1732,7 +1792,7 @@
       })
 
       panelLinks.forEach(a => {
-        a.addEventListener('pointerenter', () => { loadLibs().catch(() => {}) }, { once: true })
+        a.addEventListener('pointerenter', () => { loadLibs(a.dataset.panel).catch(() => {}) }, { once: true })
         a.addEventListener('click', e => {
           // A click with a modifier opens GitHub, as a link does.
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return

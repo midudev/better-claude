@@ -47,6 +47,6 @@ This repository is the marketplace: [`.claude-plugin/marketplace.json`](.claude-
 
 ## Development
 
-Each plugin is its own folder with its own manifest. One `package.json` at the root runs everything: `npm test`, `npm run validate`, `npm run test:node` (After's and Time Machine's unit tests) and `npm run test:mod` (every plugin's tests against the engine).
+Each plugin has its own folder and manifest. Run `npm test` at the root to run up to five suites in parallel, with output grouped by suite. Use `npm run test:node` for the Node tests (After, Image Preview and Time Machine), `npm run test:mod` for the tests against the Claude Code engine and `npm run validate` to validate the marketplace and all plugins.
 
 MIT © Miguel Ángel Durán (midudev)

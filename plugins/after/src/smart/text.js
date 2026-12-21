@@ -64,17 +64,70 @@ export function wordSimilarity (a, b) {
   return 0
 }
 
-const coverage = (from, to) =>
-  from.reduce((sum, word) => sum + Math.max(0, ...to.map(other => wordSimilarity(word, other))), 0) / from.length
+/** The start two words have to share to be alike without one being the start of the other. */
+const ALIKE = 5
+const INDEXED_TEXTS = 64
+const indexes = new Map()
+
+/**
+ * The keywords of a text, laid out so the closest one to a word is looked up instead of compared
+ * with each: two pasted prompts of a few thousand words took ten seconds to compare. Kept for the
+ * last texts, as the same queue is asked again and again.
+ */
+function indexOf (text) {
+  const known = indexes.get(text)
+  if (known) return known
+  const words = keywords(text)
+  const index = { words, whole: new Set(words), stems: new Set(), starts: new Set(), stemStarts: new Set(), alike: new Map() }
+  for (const word of index.whole) {
+    const root = stem(word)
+    for (let size = 3; size <= word.length; size++) index.starts.add(word.slice(0, size))
+    if (!index.stems.has(root)) for (let size = 3; size <= root.length; size++) index.stemStarts.add(root.slice(0, size))
+    index.stems.add(root)
+    if (word.length < ALIKE) continue
+    const start = word.slice(0, ALIKE)
+    if (index.alike.has(start)) index.alike.get(start).push(word)
+    else index.alike.set(start, [word])
+  }
+  if (indexes.size >= INDEXED_TEXTS) indexes.clear()
+  indexes.set(text, index)
+  return index
+}
+
+/** Whether `word` starts one of the words, or one of them starts it: three letters at least. */
+function sharesStart (word, words, starts) {
+  if (word.length < 3) return false
+  if (starts.has(word)) return true
+  for (let size = 3; size < word.length; size++) if (words.has(word.slice(0, size))) return true
+  return false
+}
+
+/** The highest `wordSimilarity` between `word` and the indexed ones. */
+function closest (word, index) {
+  if (index.whole.has(word)) return 1
+  const root = stem(word)
+  if (index.stems.has(root)) return 0.9
+  if (sharesStart(word, index.whole, index.starts) || sharesStart(root, index.stems, index.stemStarts)) return 0.8
+  const alike = index.alike.get(word.slice(0, ALIKE)) ?? []
+  return alike.some(other => wordSimilarity(word, other) > 0) ? 0.7 : 0
+}
+
+/** Whether the two texts share a meaningful word, or two that differ in their ending. */
+export function sharesKeyword (a, b) {
+  const index = indexOf(b)
+  return indexOf(a).words.some(word => closest(word, index) >= 0.8)
+}
+
+const coverage = (from, to) => from.words.reduce((sum, word) => sum + closest(word, to), 0) / from.words.length
 
 /**
  * How well `query` describes `target` (0..1). Weighted towards the query being fully
  * explained by the target, because users refer to tasks with a few of their words.
  */
 export function similarity (query, target) {
-  const q = keywords(query)
-  const t = keywords(target)
-  if (q.length === 0 || t.length === 0) return 0
+  const q = indexOf(query)
+  const t = indexOf(target)
+  if (q.words.length === 0 || t.words.length === 0) return 0
   return 0.7 * coverage(q, t) + 0.3 * coverage(t, q)
 }
 

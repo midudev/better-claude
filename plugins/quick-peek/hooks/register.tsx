@@ -1,11 +1,11 @@
 import type { Elements, EngineInterface, EventOf, FsStat, Register, RenderElement } from 'claude-code'
 
-import { excerptOf, languageOf } from './code'
+import { excerptOf, indexText, languageOf } from './code'
 import type { Excerpt } from './code'
 import { blocks, inline, items, markerOf, widthOf, wrap } from './markdown'
 import type { Item, Row, Run } from './markdown'
-import { lineOf, pathOfSpan, pathsIn, resolve } from './paths'
-import { MACOS, WINDOWS, WINDOWS_BUILD, WINDOWS_OPEN, WINDOWS_REVEAL, WINDOWS_TYPES, powershell } from './window'
+import { lineOf, nameOf, pathOfSpan, pathsIn, resolve } from './paths'
+import { MACOS, WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, explorer, powershell } from './window'
 
 type Engine = EngineInterface
 type Ui = Elements['terminal']
@@ -105,22 +105,32 @@ async function statOf ($: Engine, path: string) {
   const known = stats.get(path)
   if (known && now - known.at < (known.stat ? FOUND_MS : MISSING_MS)) return known.stat
   const stat = await $.fs.stat(path).catch(() => null)
+  if (stats.size >= PLANS * 4 && !stats.has(path)) stats.delete(stats.keys().next().value!)
   stats.set(path, { stat: stat && stat.kind !== 'other' ? stat : null, at: now })
   return stats.get(path)!.stat
 }
 
+type Reads = Map<string, Promise<ReturnType<typeof indexText>>>
 /**
- * The `rows` lines a preview shows of the file at `path`, around `line` when it names one: null
- * for a file that is no code nor text, too large, or holds none. Read again once the file changes.
+ * The lines around a link: a card's, or the `rows` a window shows, as tokens. Those that share
+ * `reads` read each file once: the cards of a reply, a window's tries at fewer rows.
  */
-async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, rows: number) {
+async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, reads: Reads, rows?: number) {
   const language = languageOf(path)
   if (!language || stat.kind !== 'file' || stat.size > CODE_BYTES) return null
-  const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${rows}`
+  const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${rows ?? 'card'}`
   const known = excerpts.get(key)
   if (known !== undefined) return known
-  const text = await $.fs.read(path).catch(() => undefined)
-  const excerpt = typeof text === 'string' ? excerptOf(text, language, line, rows) ?? null : null
+  let reading = reads.get(path)
+  if (!reading) {
+    reading = $.fs.read(path).then(indexText).catch(() => undefined)
+    reads.set(path, reading)
+  }
+  const file = await reading
+  // Another link to exactly the same line may have finished on this same read.
+  const cached = excerpts.get(key)
+  if (cached !== undefined) return cached
+  const excerpt = excerptOf(file, language, line, rows ?? CARD_LINES, rows !== undefined) ?? null
   if (excerpts.size >= PLANS) excerpts.delete(excerpts.keys().next().value!)
   excerpts.set(key, excerpt)
   return excerpt
@@ -132,10 +142,11 @@ async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | 
  * fits (it is cut at 240 characters); undefined for a file that is no code nor text.
  */
 async function codeOf ($: Engine, path: string, stat: FsStat, line: number | undefined) {
+  const reads: Reads = new Map()
   for (let rows = WINDOW_LINES; rows > 0; rows--) {
-    const code = await excerptAt($, path, stat, line, rows)
+    const code = await excerptAt($, path, stat, line, reads, rows)
     if (!code) return undefined
-    const { source, ...shown } = code
+    const { source, height, ...shown } = code
     const json = JSON.stringify(shown)
     if (json.length <= CODE_CHARS) return json
   }
@@ -161,15 +172,17 @@ function link (run: Run, found: { start: number; end: number; link: number }[]):
  * own Markdown. Null when no path in it leads anywhere: the engine draws the reply.
  */
 async function planOf ($: Engine, text: string): Promise<Plan | null> {
+  // Even a bare filename needs an extension. Skip Markdown parsing and host calls for prose.
+  if (!/[\\/]|\.[a-z]/i.test(text)) return null
   // A relative path leads from the folder the shell is in, or else from the project's: Claude
   // names paths from the project even after a `cd` took the shell into one of its folders.
-  const cwd = await $.session.cwd()
-  const root = await $.session.root().catch(() => cwd)
+  const [cwd, project] = await Promise.all([$.session.cwd(), $.session.root().catch(() => undefined)])
+  const root = project ?? cwd
   const key = `${cwd}\n${root}\n${text}`
   const known = plans.get(key)
   if (known && Date.now() - known.at < PLAN_MS) return known.plan
 
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+  const home = text.includes('~') ? (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) : undefined
   type Pending = { run: Run; found: { start: number; end: number; paths: string[]; line?: number }[] }
   const pending: Pending[] = []
   const runsOf = (source: string) =>
@@ -230,8 +243,10 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
   })
   // With no window, a card shows a file of code or text: its lines are read now.
   if (!windowing) {
+    // Drop the full texts and indexes when the cards have their excerpts.
+    const reads: Reads = new Map()
     await Promise.all(targets.map(async target => {
-      const code = await excerptAt($, target.path, target.stat, target.line, CARD_LINES)
+      const code = await excerptAt($, target.path, target.stat, target.line, reads)
       if (code) target.code = code
     }))
   }
@@ -252,7 +267,7 @@ const ago = (ms: number) => {
 
 /** The line the terminal shows over a path where no window can: what it is, and what a click does. */
 function cardOf (target: Target) {
-  const name = target.path.slice(Math.max(target.path.lastIndexOf('/'), target.path.lastIndexOf('\\')) + 1) || target.path
+  const name = nameOf(target.path) || target.path
   const what = target.stat.kind === 'dir' ? 'folder' : sizeOf(target.stat.size)
   return ` ${name} · ${what} · ${ago(target.stat.mtimeMs)} · click: show in folder `
 }
@@ -292,7 +307,7 @@ function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts:
           return (
             <Box key={`card:${run.link}:${part}`}>
               {client}
-              <Box position="absolute" top={-1 - (excerpt?.lines.length ?? 0)} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }} {...(excerpt && { backgroundColor: 'inverseText' })}>
+              <Box position="absolute" top={-1 - (excerpt?.height ?? 0)} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }} {...(excerpt && { backgroundColor: 'inverseText' })}>
                 <Text inverse wrap="truncate-end">{card}</Text>
                 {excerpt && <Code source={excerpt.source} path={target.path} startLine={excerpt.first} wrap="truncate-end" />}
               </Box>
@@ -359,26 +374,29 @@ function swap (drawn: RenderElement, mine: RenderElement): RenderElement {
 
 /** Shows `path` in the system's file manager, selected; with `isOpening`, opens it instead. */
 async function reveal ($: Engine, path: string, isOpening: boolean) {
-  const run = (argv: string[], env?: Record<string, string>) => $.process.run(argv, env && { env }).catch(() => undefined)
-  if (await wslOf($)) {
-    const windows = (await run(['wslpath', '-w', path]))?.stdout.trim()
-    if (windows) await run(isOpening ? ['explorer.exe', windows] : ['explorer.exe', `/select,${windows}`])
-    return
-  }
-  const system = await platformOf($)
+  const run = (argv: string[]) => $.process.run(argv).catch(() => undefined)
+  const [system, isWsl] = await Promise.all([platformOf($), wslOf($)])
   if (system === 'macos') {
     await run(isOpening ? ['open', path] : ['open', '-R', path])
     return
   }
-  if (system === 'windows') {
-    // The compiled window asks the shell, in milliseconds; where it is not there or fails,
-    // PowerShell; where PowerShell may not run either (AppLocker), Explorer itself, by its full path.
-    const file = path.replaceAll('/', '\\')
-    const env = { QUICK_PEEK_FILE: file, QUICK_PEEK_ACTION: isOpening ? 'open' : 'reveal' }
-    const exe = await assemblyOf($)
-    if (exe && (await $.fs.exists(exe).catch(() => false)) && (await run([exe], env))?.exitCode === 0) return
-    if ((await run(await powershellOf($, isOpening ? WINDOWS_OPEN : WINDOWS_REVEAL), env))?.exitCode === 0) return
-    await run([`${await windowsRootOf($)}\\explorer.exe`, isOpening ? file : `/select,${file}`])
+  if (system === 'windows' || isWsl) {
+    // Windows' shell is asked the same way under WSL, the path in its Windows form, PowerShell as
+    // `powershell.exe`, its variables crossing over through WSLENV.
+    const windows = isWsl ? (await run(['wslpath', '-w', path]))?.stdout.trim() : path.replaceAll('/', '\\')
+    if (!windows) return
+    // A folder opens in its own window: selected, it would show in its parent's.
+    const isFolder = (await statOf($, path))?.kind === 'dir'
+    const { argv, env } = explorer(windows, isOpening || isFolder, isWsl ? undefined : await windowsRootOf($))
+    if (!isWsl) {
+      const asked = await $.process.run(argv, { env }).catch(() => undefined)
+      // PowerShell may not run (AppLocker): Explorer itself, by its full path. One that ran and ended
+      // by its own deadline, Explorer hanging, says another code.
+      if (asked === undefined || asked.exitCode === 1) await run([`${await windowsRootOf($)}\\explorer.exe`, isOpening || isFolder ? windows : `/select,${windows}`])
+      return
+    }
+    const inherited = await $.env.get('WSLENV')
+    await $.process.run(['powershell.exe', ...argv.slice(1)], { env: { ...env, WSLENV: [inherited, ...Object.keys(env)].filter(Boolean).join(':') } }).catch(() => undefined)
     return
   }
   if (isOpening) {

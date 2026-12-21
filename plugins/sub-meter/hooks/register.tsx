@@ -14,6 +14,8 @@ const TICK_MS = 8000
 const DISPLAYS = ['rotate', 'both', 'session', 'week']
 const WINDOW_OF: Record<string, string> = { session: 'five_hour', week: 'seven_day' }
 const CELLS = 10
+const HOUR_MS = 3_600_000
+const WINDOW_MS: Record<string, number> = { five_hour: 5 * HOUR_MS, seven_day: 7 * 24 * HOUR_MS }
 const CYCLE_HINT = /\s*\([^()]+ to cycle\)/
 const INTERRUPT_HINT = /\s*esc to interrupt/
 // The terminal footer's row: two columns of padding at each end, the mode label at the left
@@ -36,7 +38,8 @@ const BENEATH_FLOOR = 10
 let hintWidth = 0
 let lastHint = ''
 let lastTidied = ''
-let windowCount = 0
+// The reading this process last took or adopted: what the meter draws while a /clear's new conversation holds none.
+let reading: Limit[] = []
 let tickTimer: { cancel: () => void } | undefined
 let rotateTimer: { cancel: () => void } | undefined
 
@@ -80,6 +83,31 @@ function roomOf (e: { surface: string; viewport?: RenderViewport }) {
 
 const colorFor = (percent: number) => (percent >= 90 ? 'error' : percent >= 75 ? 'warning' : 'claude')
 
+/**
+ * The cell that marks how much of the window has gone by: the last one a bar used at that same pace
+ * would fill, so the bar ends on the mark when usage keeps up with the time. None without a running window.
+ */
+function markOf (kind: string, resetsIn: number | undefined) {
+  const length = WINDOW_MS[kind]
+  if (length === undefined || resetsIn === undefined || !(resetsIn > 0)) return undefined
+  const elapsed = Math.max(0, 1 - resetsIn / length)
+  return Math.max(0, Math.round(elapsed * CELLS) - 1)
+}
+
+/** The bar's cells as runs of one look (used, free, the mark over either), after the space that parts it from the label. */
+function barOf (filled: number, mark: number | undefined) {
+  const runs: { part: 'used' | 'free' | 'mark'; text: string }[] = []
+  for (let cell = 0; cell < CELLS; cell++) {
+    const isUsed = cell < filled
+    const part = cell === mark ? 'mark' : isUsed ? 'used' : 'free'
+    const glyph = cell === mark ? '┃' : isUsed ? '━' : '─'
+    const last = runs.at(-1)
+    if (last?.part === part) last.text += glyph
+    else runs.push({ part, text: cell === 0 ? ' ' + glyph : glyph })
+  }
+  return runs
+}
+
 /** "42m", "3h 5m", "2d 4h": how long until the window resets. */
 function until (ms: number) {
   const minutes = Math.max(1, Math.round(ms / 60000))
@@ -96,7 +124,7 @@ let seenAt = 0
 async function remember ($: EngineInterface, found: Limit[]) {
   if (found.length === 0) return
   seenAt = await $.clock.now()
-  windowCount = found.length
+  reading = found
   await update($, limits, () => found)
   await $.store.set('limits', found)
   await $.store.set('at', seenAt) // after the limits, so a reader that sees the new time finds the new limits
@@ -109,27 +137,77 @@ async function syncFromStore ($: EngineInterface) {
   const saved = await $.store.get('limits')
   if (!Array.isArray(saved)) return
   seenAt = at
-  windowCount = saved.length
+  reading = saved as Limit[]
   await update($, limits, () => saved as Limit[])
+}
+
+// From the options and session.start: how often the meter takes turns, whether it does, and whether
+// someone is at the session (a /clear keeps it; a mod loaded mid-session sees no session.start).
+let rotateMs = ROTATE_SECONDS * 1000
+let isRotating = true
+let isInteractive = true
+
+function stopTimers () {
+  tickTimer?.cancel()
+  tickTimer = undefined
+  rotateTimer?.cancel()
+  rotateTimer = undefined
+}
+
+/** Shows the stored reading, then the engine's own, and (with someone at the session) keeps the meter moving. */
+async function begin ($: EngineInterface) {
+  stopTimers()
+  const [saved, storedAt, usage] = await Promise.all([
+    $.store.get('limits'),
+    $.store.get('at'),
+    $.session.usage()
+  ])
+  const fresh = windowsOf(usage.rateLimits)
+  if (fresh.length === 0 && Array.isArray(saved)) {
+    reading = saved as Limit[]
+    await update($, limits, () => saved as Limit[])
+  }
+  seenAt = Number(storedAt) || 0
+
+  await remember($, fresh)
+
+  if (isInteractive) {
+    // Another session's reading shows up within TICK_MS of being stored.
+    tickTimer = $.clock.every(TICK_MS, () => {
+      void syncFromStore($).catch(() => {}) // a failed read keeps the reading on screen
+      // At the default cadence rotation already redraws the countdown.
+      if (isRotating && rotateMs === TICK_MS && reading.length >= 2) return
+      if (reading.some(limit => limit.resetsAt !== undefined)) void update($, tick, n => n + 1)
+    })
+    if (isRotating) {
+      rotateTimer = $.clock.every(rotateMs, () => {
+        if (reading.length >= 2) void update($, view, n => n + 1)
+      })
+    }
+  }
 }
 
 /** The windows to draw: all of them, the one the rotation is on, or the one chosen. With fewer than two readings, whatever there is. */
 function visible (all: Limit[], display: string, index: number): Limit[] {
   if (display === 'both' || all.length < 2) return all
-  if (display === 'rotate') return [all[index % all.length]]
+  if (display === 'rotate') return [all[index % all.length]!]
   return all.filter(limit => limit.kind === WINDOW_OF[display])
 }
 
 export const register: Register = (on, options) => {
   seenAt = 0
-  windowCount = 0
+  reading = []
   lastHint = ''
   lastTidied = ''
+  hintWidth = 0
   const hideCycleHint = options.hideCycleHint !== false
   const hideInterruptHint = options.hideInterruptHint !== false
+  const showTimeMark = options.showTimeMark === true
   const rotateSeconds = Number(options.rotateSeconds)
-  const rotateMs = (rotateSeconds > 0 ? rotateSeconds : ROTATE_SECONDS) * 1000
+  rotateMs = (rotateSeconds > 0 ? rotateSeconds : ROTATE_SECONDS) * 1000
   const display = DISPLAYS.includes(String(options.display)) ? String(options.display) : 'rotate'
+  isRotating = display === 'rotate'
+  isInteractive = true
   const hidden = [...(hideCycleHint ? [CYCLE_HINT] : []), ...(hideInterruptHint ? [INTERRUPT_HINT] : [])]
 
   /** The hint line without the parts hidden, and without the empty parts they leave. */
@@ -144,62 +222,48 @@ export const register: Register = (on, options) => {
   }
 
   on('session.start', async ($, e, next) => {
-    tickTimer?.cancel()
-    tickTimer = undefined
-    rotateTimer?.cancel()
-    rotateTimer = undefined
-    const [saved, storedAt, usage] = await Promise.all([
-      $.store.get('limits'),
-      $.store.get('at'),
-      $.session.usage()
-    ])
-    if (Array.isArray(saved)) {
-      windowCount = saved.length
-      await update($, limits, () => saved as Limit[])
-    }
-    seenAt = Number(storedAt) || 0
-
-    await remember($, windowsOf(usage.rateLimits))
-
-    if (e.isInteractive) {
-      // Another session's reading shows up within TICK_MS of being stored.
-      tickTimer = $.clock.every(TICK_MS, () => {
-        void syncFromStore($).catch(() => {}) // a failed read keeps the reading on screen
-        if (windowCount > 0) void update($, tick, n => n + 1)
-      })
-      if (display === 'rotate') {
-        rotateTimer = $.clock.every(rotateMs, () => {
-          if (windowCount >= 2) void update($, view, n => n + 1)
-        })
-      }
-    }
+    isInteractive = e.isInteractive
+    await begin($)
     return next(e)
   })
 
+  // A /clear or a /resume ends the conversation, not the process: no session.start follows, so the timers stay,
+  // and the next tick adopts the stored reading again in the new session. Until then the meter draws
+  // the reading this process holds, as the new conversation holds none of the last one's values.
   on('session.end', ($, e, next) => {
-    tickTimer?.cancel()
-    tickTimer = undefined
-    rotateTimer?.cancel()
-    rotateTimer = undefined
+    if (e.reason === 'clear' || e.reason === 'resume') seenAt = 0
+    else {
+      stopTimers()
+      reading = []
+    }
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    await remember($, windowsOf(e.rateLimits))
+    // A cost or context update can carry old limits from before another session's reading.
+    if (e.changed.includes('rateLimits')) await remember($, windowsOf(e.rateLimits))
     return next(e)
   })
 
   // Bottom right of the prompt footer: the meter, then what is beneath it (the engine's mode labels,
   // another plugin's switch), so a plugin that draws itself last stays last whichever wraps the other.
   // Where the row is short the meter gives up its bar, then the time until the reset, then itself.
+  // The desktop app shows the subscription usage itself, so there the footer stays as it is.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
-    const all = await read($, limits)
-    if (all.length === 0) return next(e)
-    const index = display === 'rotate' && all.length >= 2 ? await read($, view) : 0
+    if (e.surface !== 'terminal') return next(e)
+    const [stored, beneath] = await Promise.all([read($, limits), next(e)])
+    const all = stored.length > 0 ? stored : reading
+    if (all.length === 0) return beneath
+    const rotating = display === 'rotate' && all.length >= 2
+    const index = rotating ? await read($, view) : 0
     const shown = visible(all, display, index)
-    if (shown.length === 0) return next(e)
-    // Subscribes this drawing to the countdown tick alongside reading the clock and beneath node
-    const [, now, beneath] = await Promise.all([read($, tick), $.clock.now(), next(e)])
+    if (shown.length === 0) return beneath
+    // Rotation at the default cadence already redraws the countdown. A reading
+    // without a reset time needs neither a clock nor a tick subscription.
+    const countdown = shown.some(limit => limit.resetsAt !== undefined)
+    const [now] = countdown
+      ? await Promise.all([$.clock.now(), rotating && rotateMs === TICK_MS ? undefined : read($, tick)])
+      : [0]
     const hasBeneath = e.props.modes.length > 0 || !isBlank(beneath)
 
     const windows = shown.map(limit => {
@@ -210,7 +274,8 @@ export const register: Register = (on, options) => {
       const label = LABELS[limit.kind] ?? limit.kind
       const used = ` ${Math.round(percent)}%`
       const reset = resetsIn !== undefined && !hasReset ? ` ↻ ${until(resetsIn)}` : ''
-      return { kind: limit.kind, label, percent, filled, used, reset, short: widthOf(label + used) }
+      const bar = barOf(filled, showTimeMark ? markOf(limit.kind, resetsIn) : undefined)
+      return { kind: limit.kind, label, percent, bar, used, reset, short: widthOf(label + used) }
     })
     const below = widthOfNode(beneath, e.props.modes)
     const hasPlugin = holdsPlugin(beneath)
@@ -234,8 +299,15 @@ export const register: Register = (on, options) => {
           <Box flexDirection="row" key={w.kind}>
             {i > 0 ? <Text dimColor>{BETWEEN}</Text> : null}
             <Text dimColor>{w.label}</Text>
-            {fit.hasBar ? <Text color={colorFor(w.percent)}>{' ' + '━'.repeat(w.filled)}</Text> : null}
-            {fit.hasBar ? <Text dimColor>{'─'.repeat(CELLS - w.filled)}</Text> : null}
+            {fit.hasBar
+              ? w.bar.map((run, at) =>
+                  run.part === 'used'
+                    ? <Text color={colorFor(w.percent)} key={`${at}`}>{run.text}</Text>
+                    : run.part === 'free'
+                      ? <Text dimColor key={`${at}`}>{run.text}</Text>
+                      : <Text bold key={`${at}`}>{run.text}</Text>
+                )
+              : null}
             <Text>{w.used}</Text>
             {fit.hasReset && w.reset ? <Text dimColor>{w.reset}</Text> : null}
           </Box>
@@ -248,19 +320,19 @@ export const register: Register = (on, options) => {
 
   // The engine draws the mode label itself; the hint line after it starts with "(shift+tab to cycle)",
   // and while Claude works holds "esc to interrupt". Its width tells the meter how much room is left.
+  // Off the terminal there is no meter to make room for: the line stays as it is.
   on('ui.render', { component: 'PromptHint' }, ($, e, next) => {
+    if (e.surface !== 'terminal') return next(e)
     if (e.props.hint !== lastHint) {
       lastHint = e.props.hint
       lastTidied = tidy(e.props.hint)
-    }
-    const hint = lastTidied
-    if (e.surface === 'terminal') {
-      const width = widthOf(hint)
+      const width = widthOf(lastTidied)
       if (width !== hintWidth) {
         hintWidth = width
         $.ui.invalidate('ui.render')
       }
     }
+    const hint = lastTidied
     return hint === e.props.hint ? next(e) : next({ ...e, props: { ...e.props, hint } })
   })
 }

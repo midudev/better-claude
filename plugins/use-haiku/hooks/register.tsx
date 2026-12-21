@@ -26,10 +26,10 @@ const NOTE = `The person sent this prompt to Haiku: you are ${HAIKU} while you a
 // What `marked` holds, so a keystroke writes it only when it flips.
 let lastMarked: boolean | undefined
 
-async function setMarked ($: EngineInterface, value: boolean) {
+function setMarked ($: EngineInterface, value: boolean) {
   if (value === lastMarked) return
   lastMarked = value
-  await $.state.set(MARKED, value)
+  return $.state.set(MARKED, value)
 }
 
 export const register: Register = on => {
@@ -47,15 +47,17 @@ export const register: Register = on => {
   on('prompt.edit', async ($, e, next) => {
     const box = await next(e)
     const isNow = isMarked(box.text)
-    await setMarked($, isNow)
+    const changed = setMarked($, isNow)
+    if (changed) await changed
     if (!isNow) return box
     return { ...box, decorations: [...(box.decorations ?? []), { start: 0, end: MARK.length, color: COLOR, bold: true }] }
   })
 
   on('prompt.submit', async ($, e, next) => {
-    await setMarked($, false)
-    const text = e.text.slice(MARK.length).trimStart()
-    if (!isMarked(e.text) || text === '' || !OWN.has(e.origin.kind)) {
+    const changed = setMarked($, false)
+    if (changed) await changed
+    const text = isMarked(e.text) && OWN.has(e.origin.kind) ? e.text.slice(MARK.length).trimStart() : ''
+    if (!text) {
       if (e.turnId === undefined) pending = false
       return next(e)
     }
@@ -87,7 +89,7 @@ export const register: Register = on => {
     const isHaiku = e.agentId === undefined
       ? e.turnId === (await read($, haikuTurn))
       : (await read($, haikuAgents)).includes(e.agentId)
-    return yield* next(isHaiku ? { ...e, model: HAIKU } : e)
+    return yield* next(isHaiku && e.model !== HAIKU ? { ...e, model: HAIKU } : e)
   })
 
   on('agent.spawn', async ($, e, next) => {
@@ -126,8 +128,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
-    const isMarkedDraft = await read($, marked)
-    if (!e.props.isDraft || !isMarkedDraft) return next(e)
+    if (!e.props.isDraft || !await read($, marked)) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
     return (

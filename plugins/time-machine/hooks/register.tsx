@@ -111,7 +111,9 @@ async function tree ($: Engine) {
 /** Saves what Claude last saw and whether a jump moved it since, with the states as they are. */
 async function remember ($: Engine) {
   const [states, cursor] = await Promise.all([read($, STATES), read($, CURSOR)])
-  await save($, states, cursor)
+  // Only the persisted metadata changed. Rewriting the timeline would redraw the pane.
+  const at = await $.clock.now()
+  await $.store.set(`session:${sessionId}`, { at, states, cursor, modelTree, jumped })
 }
 
 async function current ($: Engine) {
@@ -121,8 +123,12 @@ async function current ($: Engine) {
 
 async function addState ($: Engine, now: { tree: string; head: string | null }, kind: State['kind'], label: string, parent: State | undefined, prompt?: string) {
   const run = runner($)
-  const id = nextId(await read($, STATES))
-  const commit = await keep(run, repo!, now, refOf(id), `time-machine: #${id} · ${label}`)
+  const states = await read($, STATES)
+  const id = nextId(states)
+  const [commit, files] = await Promise.all([
+    keep(run, repo!, now, refOf(id), `time-machine: #${id} · ${label}`),
+    parent ? changes(run, repo!, parent.tree, now.tree) : []
+  ])
   const state: State = {
     id,
     kind,
@@ -132,10 +138,10 @@ async function addState ($: Engine, now: { tree: string; head: string | null }, 
     tree: now.tree,
     head: now.head,
     parent: parent?.id ?? null,
-    files: parent ? await changes(run, repo!, parent.tree, now.tree) : [],
+    files,
     ...(prompt ? { prompt } : {})
   }
-  await save($, [...await read($, STATES), state], state.id)
+  await save($, [...states, state], state.id)
   return state
 }
 
@@ -159,25 +165,70 @@ async function loadStates ($: Engine, saved: Saved | undefined) {
   await save($, states, cursor !== null && kept.has(cursor) ? cursor : null)
 }
 
+/** Takes up session `id`: its repository, the states kept for it, and nothing of the session before. */
+async function begin ($: Engine, id: string) {
+  sessionId = id
+  spinner?.cancel()
+  spinner = null
+  paneOpen = false
+  liveDoing = activity(null)
+  turn = null
+  ringAt = undefined
+  windows.clear()
+  const [persisted, located] = await Promise.all([
+    $.store.get(`session:${id}`),
+    $.session.cwd().then(cwd => locate(runner($), cwd, id))
+  ])
+  const saved = persisted as Saved | undefined
+  // A resumed or reloaded session picks up a jump Claude has not heard of yet
+  modelTree = typeof saved?.modelTree === 'string' ? saved.modelTree : null
+  jumped = saved?.jumped === true
+  repo = located
+  await loadStates($, saved)
+  await Promise.all([
+    update($, DIRTY, () => false),
+    update($, DEPARTED, () => null),
+    update($, NOTE, () => null),
+    update($, PREVIEW, () => null),
+    update($, SELECTED, () => null)
+  ])
+}
+
+/**
+ * A /clear or a /resume goes on in this process under another session, and no session.start
+ * says so. Without this its states would be numbered from 1 again under the session before,
+ * over that one's snapshots.
+ */
+async function follow ($: Engine) {
+  const id = await $.session.id()
+  if (sessionId !== '' && id !== sessionId) await exclusive(async () => { if (id !== sessionId) await begin($, id) })
+}
+
 /**
  * Removes the indexes of sessions that ended without saying so (a crash, a kill): any of ours
  * left untouched longer than the snapshots are kept.
  */
 async function pruneIndexes ($: Engine) {
   const since = await $.clock.now() - keepMs
+  const stale: string[] = []
   for (const entry of await $.fs.list(repo!.gitDir)) {
     const isOurs = /^time-machine-.+\.index$/.test(entry.name) && `${repo!.gitDir}/${entry.name}` !== repo!.index
-    if (isOurs && entry.mtimeMs < since) {
-      await $.process.run(['rm', '-f', `${repo!.gitDir}/${entry.name}`]).catch(() => undefined)
-    }
+    if (isOurs && entry.mtimeMs < since) stale.push(`${repo!.gitDir}/${entry.name}`)
+  }
+  // Keep the command line short even in a deeply nested project.
+  for (let i = 0; i < stale.length; i += 16) {
+    await $.process.run(['rm', '-f', ...stale.slice(i, i + 16)]).catch(() => undefined)
   }
 }
 
 /** Drops the saved states of the sessions older than the snapshots kept: theirs are pruned. */
 async function pruneStore ($: Engine) {
   const since = await $.clock.now() - keepMs
-  for (const key of await $.store.keys()) {
-    if (!key.startsWith('session:') || key === `session:${sessionId}`) continue
+  const keys = (await $.store.keys()).filter(key => key.startsWith('session:') && key !== `session:${sessionId}`)
+  // The first snapshot queues behind cleanup. Read a few histories at once, never all of them.
+  for (let i = 0; i < keys.length; i += 4) await Promise.all(keys.slice(i, i + 4).map(pruneKey))
+
+  async function pruneKey (key: string) {
     const saved = await $.store.get(key) as { at?: number } | undefined
     if (typeof saved?.at !== 'number' || saved.at < since) await $.store.delete(key)
   }
@@ -217,7 +268,7 @@ async function finishTurn ($: Engine): Promise<{ tree: string; head: string | nu
   const { start } = ended
   const here = await current($)
   // The files moved since the cursor without Claude, or this is the first turn
-  const from = (here?.tree === start.tree ? here : [...await read($, STATES)].reverse().find(state => state.tree === start.tree)) ??
+  const from = (here?.tree === start.tree ? here : (await read($, STATES)).findLast(state => state.tree === start.tree)) ??
     await addState($, start, here ? 'outside' : 'start', here ? 'changes outside Claude' : 'start of the session', here)
   await addState($, now, 'turn', ended.label, from, ended.prompt)
   await update($, DIRTY, () => false)
@@ -234,7 +285,7 @@ async function refresh ($: Engine) {
     return now
   }
   const states = await read($, STATES)
-  const match = [...states].reverse().find(state => state.tree === now.tree)
+  const match = states.findLast(state => state.tree === now.tree)
   if (match) await save($, states, match.id)
   await update($, DIRTY, () => !match && states.length > 0)
   return now
@@ -277,10 +328,9 @@ async function goTo ($: Engine, id: number, read0?: { tree: string; head: string
     if (!(error instanceof MoveBlocked)) throw error
     return `Time Machine: not going to #${id}: ${error.message}.${error.paths.length > 0 ? ' Move them away first.' : ''}`
   }
+  jumped = true
   await save($, await read($, STATES), target.id)
   await update($, DIRTY, () => false)
-  jumped = true
-  await remember($)
   await previewChosen($)
   // A move never touches HEAD: past a commit or a checkout, `git status` shows the difference
   const headMoved = target.head !== undefined && target.head !== now.head
@@ -337,6 +387,7 @@ async function previewChosen ($: Engine) {
 
 /** /timeline: no argument opens the pane; `<n>`, `undo` and `redo` move the files. */
 async function timeline ($: Engine, args: string): Promise<{ text: string }> {
+  await follow($)
   const arg = args.trim().replace(/^#/, '').toLowerCase()
   if (arg === 'undo') return { text: await exclusive(() => undo($)) }
   if (arg === 'redo') return { text: await exclusive(() => redo($)) }
@@ -434,28 +485,8 @@ export const register: Register = (on, options) => {
       description: 'Time Machine: the states of your files, turn by turn · <n> | undo | redo',
       argumentHint: '[n | undo | redo]'
     })
-    sessionId = await $.session.id()
-    spinner?.cancel()
-    spinner = null
-    paneOpen = false
-    liveDoing = activity(null)
-    turn = null
     writing = 0
-    ringAt = undefined
-    windows.clear()
-    const saved = await $.store.get(`session:${sessionId}`) as Saved | undefined
-    // A resumed or reloaded session picks up a jump Claude has not heard of yet
-    modelTree = typeof saved?.modelTree === 'string' ? saved.modelTree : null
-    jumped = saved?.jumped === true
-    repo = await locate(runner($), await $.session.cwd(), sessionId)
-    await loadStates($, saved)
-    await Promise.all([
-      update($, DIRTY, () => false),
-      update($, DEPARTED, () => null),
-      update($, NOTE, () => null),
-      update($, PREVIEW, () => null),
-      update($, SELECTED, () => null)
-    ])
+    await begin($, await $.session.id())
     void exclusive(async () => {
       await pruneStore($)
       if (repo) {
@@ -480,7 +511,9 @@ export const register: Register = (on, options) => {
   // the files say nothing
   on('prompt.submit', async ($, e, next) => {
     // A slash command's prompt never reaches the model as a turn: the note waits for a real one
-    if (e.command || !jumped || !repo || modelTree === null) return next(e)
+    if (e.command) return next(e)
+    await follow($)
+    if (!jumped || !repo || modelTree === null) return next(e)
     const from = modelTree
     const note = await exclusive(() => jumpNote($, from))
     return next(note ? { ...e, context: [...(e.context ?? []), note] } : e)
@@ -488,6 +521,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await follow($).catch(() => undefined)
       // A snapshot taken outside a turn (a background agent) ends where the next turn begins
       if (turn?.start) await exclusive(() => finishTurn($)).catch(() => undefined)
       turn = { label: shorten(e.text) || '(continued)', prompt: e.text.trim().slice(0, PROMPT_MAX), start: null }
@@ -562,8 +596,9 @@ export const register: Register = (on, options) => {
         const down = e.element === 'undo' && shown.at(-1) === from
         const up = (e.element === 'redo' || e.element === undefined) && shown[0] === from
         if (!down && !up) continue
-        const rows = [...await read($, STATES)].reverse()
-        const to = rows[rows.findIndex(state => state.id === from) + (down ? 1 : -1)]
+        const states = await read($, STATES)
+        const at = states.findLastIndex(state => state.id === from)
+        const to = at < 0 ? undefined : states[at + (down ? -1 : 1)]
         if (!to) break
         // A key pressed before the redraw counts from the row chosen, in the window as it will be
         ringAt = `row-${to.id}`
@@ -615,9 +650,9 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
       }
     }
   }
-  const byId = new Map(states.map(state => [state.id, state]))
-  const line = lineOf(states, cursor)
-  const rows = [...states].reverse()
+  const byId = new Map<number, State>()
+  for (const state of states) byId.set(state.id, state)
+  const line = lineOf(states, cursor, byId)
   const columns = Math.max(20, e.props.bodyColumns)
   const chosen = byId.get((selected ?? cursor) as number)
 
@@ -625,18 +660,25 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
   // shows the window of rows around the chosen one. Inline, the pane is as tall as its tree
   const pinned = e.props.placement === 'dock'
   const listRows = e.props.scroll.bodyRows - 2 - FOOTER_ROWS - (live ? 2 : 0) - (dirty ? 2 : 0)
-  const fits = !pinned || rows.length * 2 <= listRows
-  const room = fits ? rows.length : Math.max(1, Math.floor((listRows - 2) / 2))
-  const focus = Math.max(0, rows.findIndex(state => state.id === chosen?.id))
+  const fits = !pinned || states.length * 2 <= listRows
+  const room = fits ? states.length : Math.max(1, Math.floor((listRows - 2) / 2))
+  // Rows are newest first. Only copy the visible window on each spinner tick.
+  const rowIndex = (id?: number) => {
+    const index = states.findLastIndex(state => state.id === id)
+    return index < 0 ? -1 : states.length - 1 - index
+  }
   // Held by its top row, so a state landing above it does not move it; it moves only as far as
   // keeps the chosen row in it (see ui.focus)
-  let first = fits ? 0 : rows.findIndex(state => state.id === windows.get(e.surface)?.[0])
+  let first = 0
   if (!fits) {
+    const focus = Math.max(0, rowIndex(chosen?.id))
+    first = rowIndex(windows.get(e.surface)?.[0])
     if (first < 0) first = focus - Math.floor(room / 2)
     first = Math.min(Math.max(first, focus - room + 1), focus)
-    first = Math.min(Math.max(0, first), rows.length - room)
+    first = Math.min(Math.max(0, first), states.length - room)
   }
-  const visible = rows.slice(first, first + room)
+  const end = states.length - first
+  const visible = states.slice(Math.max(0, end - room), end).reverse()
   if (fits) windows.delete(e.surface)
   else windows.set(e.surface, visible.map(state => state.id))
 
@@ -733,7 +775,7 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
         {visible.map((state, i) => {
           const isHere = state.id === cursor && !dirty
           const isOff = !line.has(state.id)
-          const isLast = first + i === rows.length - 1
+          const isLast = first + i === states.length - 1
           const tag = state.kind === 'saved' ? 'kept' : state.kind === 'outside' ? 'by hand' : ''
           return (
             <Box key={`state-${state.id}`} flexDirection="column">
@@ -754,7 +796,7 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
             </Box>
           )
         })}
-        {!fits && rail('older', ' ', <Text dimColor>{first + room < rows.length ? `↓ ${rows.length - first - room} older` : ' '}</Text>)}
+        {!fits && rail('older', ' ', <Text dimColor>{first + room < states.length ? `↓ ${states.length - first - room} older` : ' '}</Text>)}
       </Box>
 
       {/* The footer: pinned to the bottom when docked, each part one fixed height, so moving

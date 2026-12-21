@@ -14,7 +14,7 @@
 // - `move` takes the working tree from one tree to another with `read-tree -m -u`: files the
 //   target lacks are removed, files it has are written. The caller snapshots first whatever
 //   it wants to keep a way back to. An ignored file is never in a snapshot, so a move that
-//   would write over one refuses (MoveBlocked) instead of losing it.
+//   would write over or remove one refuses (MoveBlocked) instead of losing it.
 
 export const REF_ROOT = 'refs/time-machine'
 // Snapshots are no one's commits: a fixed identity, so a repository without user.name works
@@ -59,7 +59,10 @@ async function git (run, argv, init = {}) {
  */
 export async function locate (run, cwd, session) {
   try {
-    const [top, gitDir] = await Promise.all([
+    const paths = await git(run, ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd })
+    const lines = paths.split(/\r?\n/)
+    // A folder name can itself contain a newline. Only then ask for the two paths separately.
+    const [top, gitDir] = lines.length === 2 ? lines : await Promise.all([
       git(run, ['rev-parse', '--show-toplevel'], { cwd }),
       git(run, ['rev-parse', '--absolute-git-dir'], { cwd })
     ])
@@ -92,7 +95,14 @@ export function isSeeded (index) {
 export async function treeOf (run, repo) {
   const init = { cwd: repo.top, env: indexEnv(repo) }
   const { index } = repo
+  const add = () => git(run, ['add', '-A', '--', '.'], init)
+  // HEAD seldom moves between two snapshots: the files are staged while git says where it is.
+  // Where it did move, the index is seeded and staged again, whatever came of this first pass
+  const ahead = seededFrom.has(index) ? add().then(() => null, error => error) : undefined
   const head = await headOf(run, repo)
+  const failed = await ahead
+  const isStaged = ahead !== undefined && (head === null || seededFrom.get(index) === head)
+  if (isStaged && failed) throw failed
   // The index is seeded from HEAD, so a tracked file the .gitignore matches stays in it, and
   // seeded again when HEAD moves (a commit, a checkout); a one-tree merge keeps the stat data
   // of the entries HEAD has unchanged
@@ -106,28 +116,36 @@ export async function treeOf (run, repo) {
     await git(run, ['read-tree', '-m', 'HEAD'], init).catch(() => git(run, ['read-tree', 'HEAD'], init))
     seededFrom.set(index, head)
   }
-  await git(run, ['add', '-A', '--', '.'], init)
-  await untrackIgnored(run, repo, head, init)
-  return { tree: await git(run, ['write-tree'], init), head }
+  if (!isStaged) await add()
+  // Ignored files seldom have to leave the index: the tree is written meanwhile, and again if any did
+  const [hasLeft, tree] = await Promise.all([untrackIgnored(run, repo, head, init), git(run, ['write-tree'], init)])
+  return { tree: hasLeft ? await git(run, ['write-tree'], init) : tree, head }
 }
 
 /**
  * A file the index holds stays in it after the .gitignore starts matching it: a .env saved
  * once, then ignored, would carry every secret written to it into the snapshots. Such files
- * leave the index, unless HEAD tracks them (then they are the repository's to keep).
+ * leave the index, unless HEAD tracks them (then they are the repository's to keep). Gives
+ * whether any left.
  */
 async function untrackIgnored (run, repo, head, init) {
   const ignored = (await git(run, ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], init)).split('\0').filter(Boolean)
-  if (ignored.length === 0) return
+  if (ignored.length === 0) return false
   let leave = ignored
   if (head !== null) {
-    // `missing` for each path HEAD does not have, in one process
-    const found = await git(run, ['cat-file', '--batch-check'], { cwd: repo.top, stdin: ignored.map(path => `${head}:${path}\n`).join('') })
+    // `missing` for each path HEAD does not have, in one process. It reads a path a line, so one
+    // with a newline in its name is asked apart
+    const plain = ignored.filter(path => !path.includes('\n'))
+    const found = plain.length === 0 ? '' : await git(run, ['cat-file', '--batch-check'], { cwd: repo.top, stdin: plain.map(path => `${head}:${path}\n`).join('') })
     const lines = found.split('\n')
-    leave = ignored.filter((_, i) => lines[i]?.endsWith(' missing'))
+    leave = plain.filter((_, i) => lines[i]?.endsWith(' missing'))
+    for (const path of ignored) {
+      if (path.includes('\n') && (await run(['git', 'cat-file', '-e', `${head}:${path}`], { cwd: repo.top })).exitCode !== 0) leave.push(path)
+    }
   }
-  if (leave.length === 0) return
+  if (leave.length === 0) return false
   await git(run, ['rm', '-q', '--cached', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...init, stdin: leave.map(path => `:(literal)${path}`).join('\0') })
+  return true
 }
 
 async function headOf (run, repo) {
@@ -163,9 +181,9 @@ async function whole (run, repo, argv) {
  * A git `-z` listing, every entry: one cut at the engine's 4 MiB of output would hide the
  * entries past the cut, so it refuses the move instead (MoveBlocked, with no paths).
  */
-async function every (run, repo, argv, { stdin, okCodes = [0] } = {}) {
-  const result = await run(['git', ...argv], { cwd: repo.top, timeoutMs: TIMEOUT_MS, ...(stdin === undefined ? {} : { stdin }) })
-  if (!okCodes.includes(result.exitCode)) throw new Error(`git ${argv[0]}: ${(result.stderr || '').trim().split('\n')[0] || `exit ${result.exitCode}`}`)
+async function every (run, repo, argv, env) {
+  const result = await run(['git', ...argv], { cwd: repo.top, timeoutMs: TIMEOUT_MS, ...(env && { env }) })
+  if (result.exitCode !== 0) throw new Error(`git ${argv[0]}: ${(result.stderr || '').trim().split('\n')[0] || `exit ${result.exitCode}`}`)
   if (result.isStdoutTruncated) throw new MoveBlocked([], 'it changes more files than can all be checked for ignored ones')
   return result.stdout.split('\0').filter(Boolean)
 }
@@ -173,14 +191,25 @@ async function every (run, repo, argv, { stdin, okCodes = [0] } = {}) {
 /** What changed from tree `a` to tree `b`: `[{ path, status, added, removed }]`. */
 export async function changes (run, repo, a, b) {
   if (a === b) return []
-  const [numstat, status] = await Promise.all([
-    whole(run, repo, ['diff', '--numstat', '--no-renames', '-z', a, b]),
-    whole(run, repo, ['diff', '--name-status', '--no-renames', '-z', a, b])
-  ])
+  const diff = ['diff', '--no-renames', '-z']
+  const both = await run(['git', ...diff, '--raw', '--numstat', a, b], { cwd: repo.top, timeoutMs: TIMEOUT_MS })
+  if (both.exitCode !== 0) throw new Error(`git diff: ${(both.stderr || '').trim().split('\n')[0] || `exit ${both.exitCode}`}`)
   const statusOf = new Map()
-  const parts = status.split('\0').filter(Boolean)
-  for (let i = 0; i + 1 < parts.length; i += 2) statusOf.set(parts[i + 1], parts[i])
-  return numstat.split('\0').filter(Boolean).map(line => {
+  let numstat
+  if (!both.isStdoutTruncated) {
+    // The raw entries come first, each `:<modes> <objects> <status>`, then its path
+    const parts = both.stdout.split('\0')
+    let at = 0
+    for (; parts[at]?.startsWith(':'); at += 2) statusOf.set(parts[at + 1], parts[at].slice(parts[at].lastIndexOf(' ') + 1))
+    numstat = parts.slice(at)
+  } else {
+    // Too long for one listing: each on its own, so the counts are not the part cut off
+    const [counts, names] = await Promise.all([whole(run, repo, [...diff, '--numstat', a, b]), whole(run, repo, [...diff, '--name-status', a, b])])
+    const parts = names.split('\0')
+    for (let i = 0; i + 1 < parts.length; i += 2) statusOf.set(parts[i + 1], parts[i])
+    numstat = counts.split('\0')
+  }
+  return numstat.filter(Boolean).map(line => {
     // `added<TAB>removed<TAB>path`: a path may hold tabs of its own, so only the first two split
     const first = line.indexOf('\t')
     const second = line.indexOf('\t', first + 1)
@@ -197,6 +226,62 @@ export async function changes (run, repo, a, b) {
   })
 }
 
+const FOLDER_END = '/'
+
+/** The folders a path is in, the nearest to the root first. @param {string} path */
+function foldersOf (path) {
+  const folders = []
+  for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) folders.push(path.slice(0, at))
+  return folders
+}
+
+/**
+ * What stands on disk where the files `added` would be written, and no snapshot holds: an ignored
+ * file by that name, one inside a folder by that name, or one by the name of a folder it needs.
+ * read-tree would remove any of them without a word. Asked of Time Machine's own index, which
+ * holds what the last snapshot did: a file staged by the person alone counts too.
+ */
+async function inTheWay (run, repo, added) {
+  const env = indexEnv(repo)
+  // A folder with nothing of the snapshot's in it is one entry, `node_modules/`
+  const listing = ['ls-files', '-z', '--others', '--directory', '--no-empty-directory']
+  const others = await every(run, repo, listing, env)
+  if (others.length === 0) return []
+  const files = new Set(others.filter(path => !path.endsWith(FOLDER_END)))
+  const folders = new Set(others.filter(path => path.endsWith(FOLDER_END)).map(path => path.slice(0, -1)))
+  // Each folder that holds one of them, with the first it holds
+  const holding = new Map()
+  for (const path of others) for (const folder of foldersOf(path)) if (!holding.has(folder)) holding.set(folder, path)
+
+  const blocked = new Set()
+  // Inside a folder listed as one entry: these have to be asked for by name
+  const unsure = []
+  for (const path of added) {
+    const above = foldersOf(path)
+    const inside = holding.get(path)
+    const file = above.find(folder => files.has(folder))
+    if (files.has(path)) blocked.add(path)
+    else if (inside !== undefined) blocked.add(inside)
+    else if (file !== undefined) blocked.add(file)
+    else {
+      const at = above.findIndex(folder => folders.has(folder))
+      if (at !== -1) unsure.push({ path, above: above.slice(at + 1) })
+    }
+  }
+  const ask = async paths => {
+    const found = []
+    for (let i = 0; i < paths.length; i += PATHS_PER_CALL) {
+      found.push(...await every(run, repo, [...listing, '--', ...paths.slice(i, i + PATHS_PER_CALL).map(path => `:(literal)${path}`)], env))
+    }
+    return found
+  }
+  for (const path of await ask(unsure.map(entry => entry.path))) blocked.add(path)
+  // A folder it needs is in the way only as a file
+  const needed = new Set(unsure.flatMap(entry => entry.above))
+  for (const path of await ask([...needed])) if (needed.has(path)) blocked.add(path)
+  return [...blocked]
+}
+
 /**
  * Takes the working tree from tree `from` to tree `to`, and gives what moved. `from` has to
  * be the tree `treeOf` just gave: Time Machine's index then matches the working tree, and a
@@ -208,13 +293,7 @@ export async function move (run, repo, from, to) {
   // The check needs every one of them: its own listing, never the summary `changes` may cut
   const added = await every(run, repo, ['diff', '--name-only', '--diff-filter=A', '--no-renames', '-z', from, to])
   if (added.length > 0) {
-    // Which of them the .gitignore matches, in one process (exit 1: none does)…
-    const ignored = await every(run, repo, ['check-ignore', '-z', '--stdin'], { stdin: added.join('\0') + '\0', okCodes: [0, 1] })
-    // …and of those, which are on disk: the ones the move would write over
-    const blocked = []
-    for (let i = 0; i < ignored.length; i += PATHS_PER_CALL) {
-      blocked.push(...await every(run, repo, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...ignored.slice(i, i + PATHS_PER_CALL).map(path => `:(literal)${path}`)]))
-    }
+    const blocked = await inTheWay(run, repo, added)
     if (blocked.length > 0) throw new MoveBlocked(blocked)
   }
   const moved = await changes(run, repo, from, to)

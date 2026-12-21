@@ -1,6 +1,6 @@
 // Mod tests, run against the engine itself: `claude plugin test .`
 import { expect, mock, test } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
+import type { Engine, Plugin } from 'claude-code/testing'
 import type { On, SessionRateLimit } from 'claude-code'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
@@ -21,15 +21,43 @@ function world (on: On, rateLimits: SessionRateLimit[] = LIMITS) {
     return { value: undefined }
   })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  on('classic.SessionStart', () => ({}))
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200_000 }, rateLimits } as never }))
   on('session.measure', ($, e) => ({ changed: e.changed }))
   // The engine's own node, as core answers it; with mode labels, a Box the tests find.
   on('ui.render', ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     if ('hint' in e.props) return <Text>{e.props.hint}</Text>
-    return e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
+    return 'modes' in e.props && e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
   })
-  return { clock, store }
+  // The conversation a /clear starts holds none of the last one's values, until the mod writes them again.
+  let isCleared = false
+  on('state.get', { plugin: 'sub-meter', key: 'limits' }, async ($, e, next) => {
+    const answer = await next(e)
+    if (!isCleared || answer.value === undefined) return answer
+    return { value: { ...answer.value, value: undefined } }
+  })
+  on('state.set', { plugin: 'sub-meter', key: 'limits' }, ($, e, next) => {
+    isCleared = false
+    return next(e)
+  })
+  /** A /clear: the session ends, the next conversation starts empty, and SessionStart says so. */
+  async function clear ($: Engine) {
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+    isCleared = true
+    await $.classic.SessionStart({ source: 'clear' })
+  }
+  return { clock, store, clear }
+}
+
+// The built-in that runs first and sends classic.SessionStart on past every plugin a person installs.
+const SEC_DEFAULT: Plugin = {
+  name: 'sec-default',
+  tier: 'prepend',
+  register (on) {
+    on('classic.SessionStart', ($, e, next) => next.to(e, 'builtin'))
+  }
 }
 
 const startSession = ($: Engine) => $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: true })
@@ -57,6 +85,32 @@ test('takes turns with the weekly window', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: 'week' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: ' 24%' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: ' ↻ 3d 4h' })).toBeDefined()
+})
+
+test('the default rotation redraws the countdown without subscribing to a second tick', async ($, on) => {
+  const w = world(on)
+  let ticks = 0
+  on('state.get', { plugin: 'sub-meter', key: 'tick' }, ($, e, next) => {
+    ticks++
+    return next(e)
+  })
+  await startSession($)
+  const ui = await footer($)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 10m' })).toBeDefined()
+  await w.clock.advance(32_000)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 9m' })).toBeDefined()
+  expect(ticks).toBe(0)
+})
+
+test('a single window starts counting down when a reset time arrives', async ($, on) => {
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58 }])
+  await startSession($)
+  const ui = await footer($)
+  expect(await ui.find({ type: 'Text', text: /↻/ })).toBeUndefined()
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [LIMITS[0]!], changed: ['rateLimits'] })
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 10m' })).toBeDefined()
+  await w.clock.advance(32_000)
+  expect(await ui.find({ type: 'Text', text: ' ↻ 2h 9m' })).toBeDefined()
 })
 
 test('takes turns as often as rotateSeconds says', { options: { rotateSeconds: 30 } }, async ($, on) => {
@@ -98,7 +152,7 @@ test('week keeps only the weekly window', { options: { display: 'week' } }, asyn
 })
 
 test('a chosen window the subscription does not report falls back to the one there is', { options: { display: 'session' } }, async ($, on) => {
-  world(on, [LIMITS[1]])
+  world(on, [LIMITS[1]!])
   await startSession($)
   expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
 })
@@ -130,6 +184,35 @@ test('ignores a reading in the shared store that is older than its own', { optio
   expect(await (await footer($)).find({ type: 'Text', text: ' 58%' })).toBeDefined()
 })
 
+test('after a /clear the meter is drawn again and keeps taking turns', { plugins: [SEC_DEFAULT] }, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await w.clear($)
+  expect(await (await footer($)).find({ type: 'Text', text: '5h' })).toBeDefined()
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: '5h' })).toBeDefined()
+})
+
+test('after a /clear it still adopts the readings of other sessions', { plugins: [SEC_DEFAULT], options: { display: 'session' } }, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await w.clear($)
+  w.store.limits = [{ ...LIMITS[0], percentUsed: 91 }, LIMITS[1]]
+  w.store.at = NOW + 1000
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: ' 91%' })).toBeDefined()
+})
+
+test('a session that really ends stops its timers', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: '5h' })).toBeDefined()
+})
+
 test('alone, with no mode labels, the meter ends the footer', async ($, on) => {
   world(on)
   await startSession($)
@@ -142,7 +225,7 @@ test("keeps the engine's mode labels after the meter", async ($, on) => {
   await startSession($)
   const ui = await footer($, ['focus'])
   const row = await ui.drawn()
-  expect(row.children?.at(-1)).toMatchObject({ props: { key: 'engine' } })
+  expect('children' in row && row.children?.at(-1)).toMatchObject({ props: { key: 'engine' } })
   expect((await ui.findAll({ type: 'Text' })).map(text => text.text)).toEqual(['5h', ' ━━━━━━', '────', ' 58%', ' ↻ 2h 10m', ' · '])
 })
 
@@ -177,9 +260,9 @@ test('a new measurement shows at once and is kept for the next session', async (
 })
 
 test('a window past its reset shows as empty', async ($, on) => {
-  const w = world(on)
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(10_000) }])
   await startSession($)
-  await w.clock.set(NOW + 3 * HOUR)
+  await w.clock.set(NOW + 16_000)
   const ui = await footer($)
   expect(await ui.find({ type: 'Text', text: ' 0%' })).toBeDefined()
 })
@@ -272,9 +355,100 @@ test('what a switch beneath gives up is not taken back: the meter only shrinks a
   expect(await texts(await footer($, [], 35))).toEqual(['⏵'])
 })
 
-test('off the terminal the meter is drawn whole', async ($, on) => {
+test('on the desktop, which shows the usage itself, the engine draws its own footer', async ($, on) => {
   world(on)
   await startSession($)
-  const ui = await $.ui.mount({ plugin: 'sub-meter', surface: 'desktop', component: 'SessionMode', props: { modes: [] }, viewport: { columns: 30, rows: 30 } })
-  expect(await ui.find({ type: 'Text', text: ' ━━━━━━' })).toBeDefined()
+  const ui = await $.ui.mount({ plugin: 'sub-meter', surface: 'desktop', component: 'SessionMode', props: { modes: ['focus'] } })
+  expect(await ui.find({ key: 'engine' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '5h' })).toBeUndefined()
+})
+
+test('on the desktop the hint line stays as it is', async ($, on) => {
+  world(on)
+  const ui = await $.ui.mount({ plugin: 'sub-meter', surface: 'desktop', component: 'PromptHint', props: { isDraft: false, isWorking: true, hint: 'esc to interrupt' } })
+  expect(await ui.find({ type: 'Text', text: 'esc to interrupt' })).toBeDefined()
+})
+
+test('a context-only measurement leaves the newer subscription reading in the store', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  w.store.limits = [{ ...LIMITS[0], percentUsed: 91 }]
+  w.store.at = NOW + 1000
+  await w.clock.advance(2000)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: LIMITS, changed: ['context'] })
+  expect(w.store.at).toBe(NOW + 1000)
+  await w.clock.advance(6000)
+  expect(await (await footer($)).find({ type: 'Text', text: ' 91%' })).toBeDefined()
+})
+
+const bar = async ($: Engine) => (await texts(await footer($))).slice(1, -2).join('')
+
+test('by default there is no time mark', { options: { display: 'session' } }, async ($, on) => {
+  world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ━━━━━━────')
+  expect(await (await footer($)).find({ type: 'Text', text: '┃' })).toBeUndefined()
+})
+
+test('showTimeMark draws a vertical mark over the bar at how much of the window has gone by', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
+  world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ━━━━━━─┃──')
+  const mark = await (await footer($)).find({ type: 'Text', text: '┃' })
+  expect(mark?.props.bold).toBe(true)
+})
+
+test('the mark is drawn over the used cells when usage runs ahead of the time, and the bar stays in its color', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
+  world(on, [{ kind: 'five_hour', percentUsed: 80, resetsAt: at(4 * HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ━┃━━━━━━──')
+  const ui = await footer($)
+  expect((await ui.find({ type: 'Text', text: ' ━' }))?.props.color).toBe('warning')
+  expect((await ui.find({ type: 'Text', text: '━━━━━━' }))?.props.color).toBe('warning')
+})
+
+test('the weekly mark measures seven days', { options: { display: 'week', showTimeMark: true } }, async ($, on) => {
+  world(on, [{ kind: 'seven_day', percentUsed: 20, resetsAt: at(84 * HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ━━──┃─────')
+})
+
+test('the mark moves as time goes by', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(4 * HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ─┃────────')
+  await w.clock.set(NOW + HOUR / 2)
+  expect(await bar($)).toBe(' ──┃───────')
+})
+
+test('the mark stays within the bar at both ends of the window', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
+  world(on, [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(5 * HOUR) }])
+  await startSession($)
+  expect(await bar($)).toBe(' ┃─────────')
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 0, resetsAt: at(60_000) }], changed: ['rateLimits'] } as never)
+  expect(await bar($)).toBe(' ─────────┃')
+})
+
+test('without a reset time, or past it, there is no mark', { options: { display: 'session', showTimeMark: true } }, async ($, on) => {
+  const w = world(on, [{ kind: 'five_hour', percentUsed: 58, resetsAt: at(10_000) }])
+  await startSession($)
+  await w.clock.set(NOW + 16_000)
+  expect(await texts(await footer($))).toEqual(['5h', ' ──────────', ' 0%'])
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 58 }], changed: ['rateLimits'] } as never)
+  expect(await texts(await footer($))).toEqual(['5h', ' ━━━━━━', '────', ' 58%'])
+})
+
+test('the mark keeps the bar its width: the meter gives it up where it did without', { options: { showTimeMark: true } }, async ($, on) => {
+  world(on)
+  await startSession($)
+  expect(await texts(await footer($, [], 56))).toEqual(['5h', ' ━━━━━', '┃', '────', ' 58%', ' ↻ 2h 10m'])
+  expect(await texts(await footer($, [], 55))).toEqual(['5h', ' 58%', ' ↻ 2h 10m'])
+})
+
+test('after a /resume, which no session.start follows, the meter keeps moving', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  await w.clock.advance(8000)
+  expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
 })

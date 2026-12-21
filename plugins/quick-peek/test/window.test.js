@@ -10,7 +10,6 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { excerptOf, languageOf } from '../hooks/code.ts'
 import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES } from '../hooks/window.ts'
 
 const skip = process.platform !== 'win32' && 'the window is Windows\''
@@ -151,7 +150,8 @@ describe('the Windows window', { skip }, () => {
     const text = Array.from({ length: 30 }, () => Array.from({ length: 120 }, (_, i) => i % 10).join(',')).join('\n')
     const file = join(folder, 'numbers.json')
     writeFileSync(file, text)
-    const { source, ...shown } = excerptOf(text, languageOf(file), 10, 12)
+    const tokens = Array.from({ length: 120 }, (_, i) => [['n', String(i % 10)], ['', ',']]).flat().slice(0, -1)
+    const shown = { language: 'JSON', count: 30, first: 6, mark: 10, lines: Array.from({ length: 12 }, () => tokens) }
     // Compiled anew, in a folder of its own that is not there yet.
     const { said, status } = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_CODE: JSON.stringify(shown), QUICK_PEEK_ASSEMBLY: join(folder, 'large', WINDOWS_BUILD), LONG_PATH: 'x'.repeat(15_000) })
     assert.equal(status, 0, said)

@@ -29,7 +29,7 @@ Before the first response of a session (a fresh or resumed one), and right after
 
 One hooks module ([`hooks/register.tsx`](hooks/register.tsx)):
 
-- `$.session.usage()` gives the first reading at start; `session.measure` hands over `context.percent` after each response that moved it (the status line's `used_percentage`).
+- `$.session.usage()` gives the first reading at start or when the first display attaches to a headless session. Until then the meter does no polling. The event `session.measure` hands over `context.percent` after each response that moved it (the status line's `used_percentage`).
 - A resume or a rewind changes the fill without raising any event, so every 2 seconds it reads `$.session.usage()` again (a free call) and takes the figure when it moved.
 - While the engine has no figure, it calls `$.session.usage({ breakdown: 'full' })` once, the count `/context` makes, and keeps that estimate until the next response.
 - A `ui.render` hook on `AbovePrompt` draws the meter at the right end of the band right above the prompt; whatever the engine or another plugin draws there (Image Preview's chips) stays above it.

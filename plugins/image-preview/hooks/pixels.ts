@@ -12,7 +12,7 @@ function channelOf (mask: number) {
   let shift = 0
   while (((mask >>> shift) & 1) === 0) shift++
   let bits = 0
-  while (((mask >>> (shift + bits)) & 1) === 1) bits++
+  while (shift + bits < 32 && ((mask >>> (shift + bits)) & 1) === 1) bits++
   return { shift, max: 2 ** bits - 1 }
 }
 
@@ -39,7 +39,12 @@ export function parseBmp (bytes: Uint8Array): Pixels {
   const masks = compression === 3
     ? [54, 58, 62, 66].map(at => (at === 66 && headerSize < 56) || at + 4 > bytes.length ? 0 : view.getUint32(at, true))
     : bits === 32 ? [0xff0000, 0xff00, 0xff, 0xff000000] : null
-  const channels = masks?.map(channelOf)
+  // Most 32-bit writers use byte-aligned BGRA. Only unusual masks need bit extraction.
+  const bgra = bits === 32 && masks?.[0] === 0xff0000 && masks[1] === 0xff00 && masks[2] === 0xff &&
+    (masks[3] === 0xff000000 || masks[3] === 0)
+  const channels = bgra ? null : masks?.map(channelOf)
+  const hasAlphaByte = bgra && masks?.[3] !== 0
+  const pixelBytes = bits / 8
 
   const data = new Uint8Array(width * height * 4)
   let hasAlpha = false
@@ -51,20 +56,21 @@ export function parseBmp (bytes: Uint8Array): Pixels {
         const value = view.getUint32(start + x * 4, true)
         for (let c = 0; c < 4; c++) {
           const channel = channels[c]
-          data[out + c] = channel ? Math.round((((value >>> channel.shift) & channel.max) * 255) / channel.max) : 255
+          data[out + c] = channel ? Math.round((((value >>> channel.shift) & channel.max) >>> 0) * 255 / channel.max) : 255
         }
         if (data[out + 3] !== 0) hasAlpha = true
       } else {
-        const at = start + x * 3
+        const at = start + x * pixelBytes
         data[out] = bytes[at + 2]!
         data[out + 1] = bytes[at + 1]!
         data[out + 2] = bytes[at]!
-        data[out + 3] = 255
+        data[out + 3] = hasAlphaByte ? bytes[at + 3]! : 255
+        if (hasAlphaByte && data[out + 3] !== 0) hasAlpha = true
       }
     }
   }
   // A writer that leaves the alpha byte unused fills it with zeros: the picture is opaque.
-  if (channels && !hasAlpha) for (let i = 3; i < data.length; i += 4) data[i] = 255
+  if ((channels || hasAlphaByte) && !hasAlpha) for (let i = 3; i < data.length; i += 4) data[i] = 255
 
   return { width, height, data }
 }
@@ -102,11 +108,14 @@ const HALF = SIDE / 2
 const POINTS = SIDE * SIDE
 
 /** A block element, and which of a cell's points its foreground covers. */
-type Shape = { glyph: number; inside: Uint8Array; count: number }
+type Shape = { glyph: number; inside: Uint8Array; offsets: Uint8Array }
 
 const shape = (glyph: number, covers: (x: number, y: number) => boolean): Shape => {
   const inside = Uint8Array.from({ length: POINTS }, (_, i) => (covers(i % SIDE, Math.floor(i / SIDE)) ? 1 : 0))
-  return { glyph, inside, count: inside.reduce((sum, bit) => sum + bit, 0) }
+  // Triplet offsets in the encoded RGB buffer. The same masks serve every cell.
+  const offsets = []
+  for (let i = 0; i < POINTS; i++) if (inside[i]) offsets.push(i * 3)
+  return { glyph, inside, offsets: Uint8Array.from(offsets) }
 }
 
 // The ways a cell can be split in two colors: the halves, the eighths from the bottom and from the
@@ -210,15 +219,21 @@ function shapeOf ({ encoded, shows, shown }: Points) {
     total1 += encoded[i + 1]!
     total2 += encoded[i + 2]!
   }
+  // A solid cell has no better split. Common for screenshots of source code.
+  if (total0 === encoded[0]! * POINTS && total1 === encoded[1]! * POINTS && total2 === encoded[2]! * POINTS) {
+    let i = 3
+    while (i < encoded.length && encoded[i] === encoded[i % 3]) i++
+    if (i === encoded.length) return undefined
+  }
   let bestScore = (total0 ** 2 + total1 ** 2 + total2 ** 2) / POINTS
   for (const candidate of SHAPES) {
     let sum0 = 0
     let sum1 = 0
     let sum2 = 0
-    const { inside, count } = candidate
-    for (let i = 0; i < POINTS; i++) {
-      if (inside[i] === 0) continue
-      const at = i * 3
+    const { offsets } = candidate
+    const count = offsets.length
+    for (let i = 0; i < count; i++) {
+      const at = offsets[i]!
       sum0 += encoded[at]!
       sum1 += encoded[at + 1]!
       sum2 += encoded[at + 2]!

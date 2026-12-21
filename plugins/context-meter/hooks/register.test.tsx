@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, SessionContextUsage } from 'claude-code'
 
 const WINDOW = 200_000
-const BAND = { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} }
 
 const fill = (percent?: number): SessionContextUsage =>
   percent === undefined ? { window: WINDOW } : { window: WINDOW, tokens: (WINDOW * percent) / 100, percent }
@@ -24,6 +24,7 @@ function world (on: On, context: SessionContextUsage = fill(), estimate: number 
     return { value: { startedAt: 0, context: { ...live.context, breakdown }, rateLimits: [] } as never }
   })
   on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('ui.render', ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     return <Box key="engine"><Text>[Image #1] hover to preview</Text></Box>
@@ -124,4 +125,36 @@ test('yields the band to a survey', async ($, on) => {
   await startSession($)
   const ui = await band($, { hasSurvey: true })
   expect(await ui.find({ key: 'context-meter' })).toBeUndefined()
+})
+
+test('a headless session waits for a display before counting context', async ($, on) => {
+  const w = world(on, fill(), 35)
+  on('session.attach', ($, e) => ({ clientId: e.clientId }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
+  await measure($)
+  await w.clock.advance(60_000)
+  expect(w.live.counts).toBe(0)
+  await $.session.attach({ surface: 'desktop', clientId: 'desk' })
+  await w.clock.advance(2000)
+  expect(w.live.counts).toBe(1)
+  expect(await (await band($)).find({ type: 'Text', text: 'context ~35%' })).toBeDefined()
+})
+
+test('a /clear or a /resume, which no session.start follows, goes on with the fill of the new conversation', async ($, on) => {
+  const w = world(on, fill(42), 9)
+  await startSession($)
+  for (const reason of ['clear', 'resume'] as const) {
+    await $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } })
+    w.live.context = fill()
+    await w.clock.advance(2000)
+    expect(await (await band($)).find({ type: 'Text', text: 'context ~9%' })).toBeDefined()
+    w.live.context = fill(42)
+    await w.clock.advance(2000)
+  }
+  expect(w.live.counts).toBe(2)
+  // A session that really ends stops the checks.
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
+  w.live.context = fill()
+  await w.clock.advance(10_000)
+  expect(w.live.counts).toBe(2)
 })

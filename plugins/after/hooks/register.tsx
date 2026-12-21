@@ -60,7 +60,8 @@ const CHANGE_COLOR: Record<string, string> = { new: 'green', starting: 'green', 
 const PANE_TAG: Record<string, string> = { new: '← new', moved: '← moved', edited: '← edited' }
 // The row a slash command leaves in the transcript, which the model reads on its next request
 const COMMAND_RECORD = /<command-name>\/(?:after:)?(?:after|before)<\/command-name>/
-const COMMAND_ARGS = /<command-args>[\s\S]*?<\/command-args>/
+// To the last closing tag: a task may hold one of its own
+const COMMAND_ARGS = /<command-args>[\s\S]*<\/command-args>/
 // What a command answers: a reference to the card it drew ("#lq2x9k-3")
 const CARD_REF = /#([0-9a-z]+-[0-9a-z]+)\s*$/
 
@@ -100,8 +101,7 @@ export const register: Register = (on, options) => {
       immediate: true
     })
     await exclusive(() => load($))
-    await prune($)
-    await warnAboutShims($)
+    await Promise.all([prune($), warnAboutShims($)])
     return next(e)
   })
 
@@ -184,8 +184,7 @@ async function load ($: Engine): Promise<AfterQueue> {
 
 async function publish ($: Engine, state: AfterQueue): Promise<AfterQueue> {
   current = state
-  await $.state.set(QUEUE_REF, state)
-  await $.store.set(storeKey(state.sessionId), state)
+  await Promise.all([$.state.set(QUEUE_REF, state), $.store.set(storeKey(state.sessionId), state)])
   if (settings.display === 'status') $.ui.status(statusLine(state))
   return state
 }
@@ -203,14 +202,19 @@ function commit<T extends { state: AfterQueue }> ($: Engine, apply: (state: Afte
 
 async function prune ($: Engine) {
   const now = await $.clock.now()
-  for (const key of await $.store.keys()) {
+  const keys = await $.store.keys()
+  const active = storeKey(current?.sessionId ?? null)
+  // Bound concurrent store calls even after months of sessions.
+  for (let i = 0; i < keys.length; i += 8) await Promise.all(keys.slice(i, i + 8).map(pruneKey))
+
+  async function pruneKey (key: string) {
     if (key.startsWith(CARD_PREFIX)) {
       // A card's reference starts with the time it was drawn
       const drawnAt = Number.parseInt(key.slice(CARD_PREFIX.length).split('-')[0] ?? '', 36)
       if (!(now - drawnAt <= CARD_MAX_AGE_MS)) await $.store.delete(key)
-      continue
+      return
     }
-    if (!key.startsWith(STORE_PREFIX)) continue
+    if (!key.startsWith(STORE_PREFIX) || key === active) return
     const state = (await $.store.get(key)) as Partial<AfterQueue> | undefined
     const isEmpty = !state?.items?.length && !state?.running
     if (isEmpty && now - (state?.updatedAt ?? 0) > STORE_MAX_AGE_MS) await $.store.delete(key)
@@ -236,7 +240,7 @@ async function finishTurn ($: Engine, isAnswered: boolean) {
   }))
   if (!isAnswered) return
   if (finished && state.items.length === 0 && settings.display !== 'none') $.ui.toast('After · all queued tasks done')
-  startNext($)
+  if (canStart(state) || resolving > 0) startNext($)
 }
 
 /** Hands the next task to Claude if it is idle and the queue may run. */
@@ -502,10 +506,10 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
   const elements = $.ui.resolve(e)
   const { Box, Button, Text } = elements
   const Input = 'Input' in elements ? elements.Input : undefined
-  const state = (await read($, QUEUE)) ?? (createState({}) as AfterQueue)
-  const note = await read($, NOTE)
-  const draft = await read($, DRAFT)
-  const selectedId = await read($, SELECTED)
+  const [queue, note, draft, selectedId] = await Promise.all([
+    read($, QUEUE), read($, NOTE), read($, DRAFT), read($, SELECTED)
+  ])
+  const state = queue ?? (createState({}) as AfterQueue)
   const status = describeStatus(state)
   const editing = draft.editId === null ? -1 : state.items.findIndex(item => item.id === draft.editId)
   const selected = state.items.find(item => item.id === selectedId) ?? state.items[0] ?? null
