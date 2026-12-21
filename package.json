@@ -1,6 +1,6 @@
 {
   "name": "better-claude",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Plugins and mods for Claude Code by midudev: After, Use Haiku, Think Hard, Token Meter, Sub Meter, Context Meter, Image Preview, Quick Peek, Time Machine, Commit and Narrator.",
   "type": "module",
   "license": "MIT",
