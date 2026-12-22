@@ -437,6 +437,8 @@ test('without a window, each path carries a card the terminal reveals over it', 
   const [box] = (await ui.findAll({ type: 'Box' })).filter(found => found.props.position === 'absolute')
   expect(box).toMatchObject({ props: { top: -1, display: 'none' } })
   expect(box!.children).toHaveLength(1)
+  const card = await ui.find({ key: 'card:0:0' })
+  expect(card!.children[1]).toMatchObject({ type: 'Box', hover: { display: 'flex' } })
   await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
   await w.clock.advance(300)
   expect(w.windows).toHaveLength(0)
