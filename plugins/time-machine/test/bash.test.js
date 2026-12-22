@@ -6,7 +6,7 @@ import { readOnly } from '../src/bash.js'
 describe('readOnly', () => {
   test('commands that only look, alone or chained', () => {
     for (const command of ['ls', 'cat a.ts | grep x', 'cd src && ls', 'git log --oneline -5', 'git branch --show-current',
-      'rg foo -g "*.ts"', 'git for-each-ref refs/heads', 'git -C ../other status', 'git stash list', 'env', 'git diff HEAD~1 && git status', 'git status 2>&1', 'rg foo src 2>/dev/null | head', 'fd -e ts --hidden', 'tree -L 2 src']) {
+      'rg foo -g "*.ts"', 'git for-each-ref refs/heads', 'git -C ../other status', 'git stash list', 'env', 'git diff HEAD~1 && git status', 'git status 2>&1', 'rg foo src 2>/dev/null | head', 'fd -e ts --hidden', 'tree -L 2 src', 'git reflog -n 5', 'git reflog show HEAD']) {
       assert.equal(readOnly(command), true, command)
     }
   })
@@ -19,7 +19,10 @@ describe('readOnly', () => {
       'env rm -rf build', 'env NODE_ENV=production npm run build', 'fd -e tmp -x rm', 'fd -e tmp --exec rm',
       'ls & rm -rf x', 'diff <(rm x) b', 'git diff --output=patch.diff', 'tree -o out.txt', 'find . -fls out.txt',
       'rg --pre ./script.sh foo',
-      'fd -Hx rm', 'fd -xrm', 'ls && fd . -tfX rm', 'tree -ao out.txt', 'find . -okdir rm {} +']) {
+      'fd -Hx rm', 'fd -xrm', 'ls && fd . -tfX rm', 'tree -ao out.txt', 'find . -okdir rm {} +',
+      // Paths that merely start with /dev/null and mutating git reflog subcommands
+      'echo hi >/dev/null.txt', 'echo hi >/dev/null_copy', 'echo hi >/dev/null/out',
+      'git reflog expire --expire=now --all', 'git reflog delete HEAD@{0}', 'git reflog drop HEAD@{0}']) {
       assert.equal(readOnly(command), false, command)
     }
   })
