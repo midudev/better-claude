@@ -1,6 +1,6 @@
 {
   "name": "quick-peek",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "The paths in Claude's replies become links: hover one to preview it, click it to show it in Finder.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",
@@ -21,7 +21,7 @@
     "window": {
       "type": "boolean",
       "title": "Preview in a window",
-      "description": "On macOS, show the preview in a small window by the pointer: the file's Quick Look thumbnail, its kind, size and age. Off, the terminal shows a one-line card over the path.",
+      "description": "On macOS and Windows, show the preview in a small window by the pointer: the file's thumbnail, its kind, size and age (its date, on Windows). Off, the terminal shows a one-line card over the path.",
       "default": true
     }
   }

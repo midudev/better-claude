@@ -14,7 +14,7 @@ const mods = [
 if (mode === 'all' || mode === 'node') {
   jobs.push([process.execPath, '--test', ...process.argv.slice(3),
     'plugins/after/test/*.test.js', 'plugins/image-preview/test/*.test.js', 'plugins/narrator/test/*.test.js',
-    'plugins/time-machine/test/*.test.js'])
+    'plugins/quick-peek/test/*.test.js', 'plugins/time-machine/test/*.test.js'])
 }
 if (mode === 'all' || mode === 'mod') {
   for (const name of mods) jobs.push(['claude', 'plugin', 'test', `./plugins/${name}`])
