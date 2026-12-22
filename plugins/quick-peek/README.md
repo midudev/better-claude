@@ -25,7 +25,7 @@ A path a row cannot hold is drawn in parts, cut after a `/`, and each part is th
 | System | Click | Hover |
 | --- | --- | --- |
 | macOS | Finder, the file selected | A window by the pointer, with the Quick Look thumbnail |
-| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card over the path: its size (`folder` for a folder) and how long ago it changed |
+| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card beside the path: its size (`folder` for a folder) and how long ago it changed |
 | Windows | Explorer, asked through PowerShell without starting a new one (each `explorer.exe` left a process behind): the file selected (`SHOpenFolderAndSelectItems`), a folder opened in its own window, the window shown in front. Where PowerShell is held to its constrained language (AppLocker, WDAC) or its helper cannot be compiled, Explorer is started as before, and so it is where PowerShell may not run at all. Paths in Windows form (`C:\Users\…`, `C:/Users/…`), relative, from home, and as Git Bash writes them (`/c/Users/…`) | A window by the pointer, with the shell's thumbnail (a PDF's first page, rendered by Windows itself): nothing to install |
 | WSL | Windows' Explorer, asked the same way through `powershell.exe`, the path turned into its Windows form by `wslpath -w` | The card |
 
@@ -46,7 +46,7 @@ Turn the window off with the **Preview in a window** option (`/config`) to get t
 - A path is looked at when the reply is drawn; one created later becomes a link the next time the reply is drawn (scrolling it into view).
 - Dragging to select text that starts on a path does not select: the path takes the pointer.
 - A window stays a minute at most, and closes when another app comes to the front or the pointer goes a few rows away (the terminal does not say when the pointer leaves it).
-- The card is drawn over the row above the path: on the first row on screen it is cut.
+- The card is drawn beside the path. With text after the path, or no room, it is drawn over the row above: on the first row on screen it is cut.
 - A file of code over 1 MB, or one with what text never holds (a NUL), shows its thumbnail or icon, not its lines. Its colours come from a small highlighter of the mod's own; lines inside a block comment that opens above them are coloured as code.
 - An SVG is a picture: it shows its thumbnail, not its source.
 - Option-click needs the terminal to report the Option key with the click; some keep Option-click for themselves. On Windows, Windows Terminal and VS Code's terminal report Alt with the click.

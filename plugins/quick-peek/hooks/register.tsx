@@ -267,7 +267,7 @@ function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts:
     return (
       <Box flexDirection="row">
         {row.length === 0 && <Text> </Text>}
-        {row.map(run => {
+        {row.map((run, i) => {
           const at = column
           column += widthOf(run.text)
           const { bold, italic, strike, code, href } = run.style
@@ -281,17 +281,19 @@ function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts:
           const props = { label: run.text, path: target.path, ...(target.line !== undefined && { line: target.line }), ...(bold && { bold }), ...(italic && { italic }), ...(strike && { strike }) }
           const client = <Client key={`path:${run.link}:${part}`} module="./link.tsx" props={props} />
           if (windowing) return client
-          // No window: a card over the path, which the terminal reveals while the pointer is on it,
-          // ending where the path does, or starting where it does if the path is the shorter, and
-          // moved left as far as it needs to end inside the reply. Not over the path's start: that
-          // is where a terminal that opens a file on a click says so.
+          // No window: a card the terminal reveals while the pointer is on the path. It sits beside
+          // the path, clear of the row above, where a terminal that opens a file on a click says so.
+          // With text after the path, which would be drawn over it, or no room, it goes on the row
+          // above: ending where the path does, or starting where it does if the path is the shorter,
+          // and moved left as far as it needs to end inside the reply.
           const card = cardOf(target)
           const cardWidth = Math.min(widthOf(card), width)
-          const left = Math.max(-at, Math.min(Math.max(0, widthOf(run.text) - cardWidth), width - at - cardWidth))
+          const isBeside = i === row.length - 1 && column + 1 + cardWidth <= width
+          const left = isBeside ? widthOf(run.text) + 1 : Math.max(-at, Math.min(Math.max(0, widthOf(run.text) - cardWidth), width - at - cardWidth))
           return (
             <Box key={`card:${run.link}:${part}`}>
               {client}
-              <Box position="absolute" top={-1} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }}>
+              <Box position="absolute" top={isBeside ? 0 : -1} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }}>
                 <Text inverse wrap="truncate-end">{card}</Text>
               </Box>
             </Box>
