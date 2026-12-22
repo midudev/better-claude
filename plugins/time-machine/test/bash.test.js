@@ -22,7 +22,8 @@ describe('readOnly', () => {
       'fd -Hx rm', 'fd -xrm', 'ls && fd . -tfX rm', 'tree -ao out.txt', 'find . -okdir rm {} +',
       // Paths that merely start with /dev/null and mutating git reflog subcommands
       'echo hi >/dev/null.txt', 'echo hi >/dev/null_copy', 'echo hi >/dev/null/out',
-      'git reflog expire --expire=now --all', 'git reflog delete HEAD@{0}', 'git reflog drop HEAD@{0}']) {
+      'git reflog expire --expire=now --all', 'git reflog delete HEAD@{0}', 'git reflog drop HEAD@{0}',
+      "git reflog 'expire' --all", 'git reflog "delete" HEAD@{0}', 'git reflog \\drop', "git reflog exp'i're --all"]) {
       assert.equal(readOnly(command), false, command)
     }
   })
