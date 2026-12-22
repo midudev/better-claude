@@ -479,6 +479,34 @@ test('the card ends inside the reply: a path by its right edge moves it left', c
   expect(at + left + width).toBe(58)
 })
 
+test('the card sits beside its path while it fits to the last column; one column less and it goes above', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  const path = 'README.md'
+  const place = async (before: string) => {
+    const ui = await reply($, `${before} ${path}`)
+    const card = await cardAt(ui)
+    await ui.unmount()
+    return card
+  }
+  const { width } = await place('Mira')
+  // The column the path starts at for the card, a space after it, to end on the reply's last: 58.
+  const at = 58 - width - 1 - path.length
+  expect(await place('x'.repeat(at - 1))).toMatchObject({ top: 0, left: path.length + 1 })
+  expect((await place('x'.repeat(at))).top).toBe(-1)
+})
+
+test('each part of a path a row cannot hold has its card, inside the reply', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  // The reply is 20 columns wide, less than the card, which takes them all.
+  const ui = await reply($, `Listo: ${VIDEO}`, { ...SCREEN, columns: 22 })
+  expect(await ui.find({ key: 'card:0:0' })).toBeDefined()
+  expect(await ui.find({ key: 'card:0:1' })).toBeDefined()
+  const boxes = (await ui.findAll({ type: 'Box' })).filter(found => found.props.position === 'absolute')
+  expect(boxes.map(({ props }) => [props.top, props.left, props.width])).toEqual([[-1, -'Listo: '.length, 20], [-1, 0, 20]])
+})
+
 test('without a window, the card of a file of code is its size and age, with none of its lines', cards, async ($, on) => {
   world(on)
   await startSession($)
