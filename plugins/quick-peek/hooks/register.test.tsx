@@ -511,12 +511,12 @@ test('under WSL a click asks Windows\' shell through powershell.exe, the path in
   expect(w.runEnvs[at]).toEqual({ QUICK_PEEK_PATH: windows, QUICK_PEEK_OPEN: '0', WSLENV: 'WT_SESSION:QUICK_PEEK_PATH:QUICK_PEEK_OPEN' })
 })
 
-test('two links to the same excerpt share a single file read', cards, async ($, on) => {
+test('without a window, a reply with links to a file of code reads no file', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const ui = await reply($, 'See src/app.ts and `src/app.ts`.')
   expect(await ui.find({ key: 'path:1:0' })).toBeDefined()
-  expect(w.reads).toEqual([SOURCE])
+  expect(w.reads).toEqual([])
 })
 
 test('an excerpt near EOF keeps CRLF line numbers and counts the final unterminated line', () => {
@@ -529,13 +529,13 @@ test('an excerpt near EOF keeps CRLF line numbers and counts the final untermina
   }
 })
 
-test('different lines of a file share one read and get distinct cards', cards, async ($, on) => {
+test('links to different lines of a file each keep their line, and read no file', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const ui = await reply($, 'See src/app.ts:2 and `src/app.ts:6`.')
   expect(await ui.find({ key: 'path:0:0' })).toMatchObject({ props: { props: { line: 2 } } })
   expect(await ui.find({ key: 'path:1:0' })).toMatchObject({ props: { props: { line: 6 } } })
-  expect(w.reads).toEqual([SOURCE])
+  expect(w.reads).toEqual([])
 })
 
 test('card excerpts across index boundaries leave highlighting to the terminal', () => {
