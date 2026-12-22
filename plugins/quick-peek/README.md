@@ -25,7 +25,7 @@ A path a row cannot hold is drawn in parts, cut after a `/`, and each part is th
 | System | Click | Hover |
 | --- | --- | --- |
 | macOS | Finder, the file selected | A window by the pointer, with the Quick Look thumbnail |
-| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card over the path: its size and how long ago it changed |
+| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card over the path: its size (`folder` for a folder) and how long ago it changed |
 | Windows | Explorer, asked through PowerShell without starting a new one (each `explorer.exe` left a process behind): the file selected (`SHOpenFolderAndSelectItems`), a folder opened in its own window, the window shown in front. Where PowerShell is held to its constrained language (AppLocker, WDAC) or its helper cannot be compiled, Explorer is started as before, and so it is where PowerShell may not run at all. Paths in Windows form (`C:\Users\…`, `C:/Users/…`), relative, from home, and as Git Bash writes them (`/c/Users/…`) | A window by the pointer, with the shell's thumbnail (a PDF's first page, rendered by Windows itself): nothing to install |
 | WSL | Windows' Explorer, asked the same way through `powershell.exe`, the path turned into its Windows form by `wslpath -w` | The card |
 

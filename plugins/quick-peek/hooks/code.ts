@@ -16,7 +16,7 @@ export type Language = { name: string; grammar: Grammar }
  * What a preview shows of a file: its language and how many lines it has; the lines from `first`,
  * as written (`source`) and as tokens; `mark`, the line the path names, 0 for none.
  */
-export type Excerpt = { language: string; count: number; first: number; mark: number; source: string; height: number; lines?: Token[][] }
+export type Excerpt = { language: string; count: number; first: number; mark: number; source: string; lines: Token[][] }
 
 // The most lines shown before the one a path names (a third of the rows, at most), a tab's
 // columns, and the longest line kept.
@@ -146,9 +146,8 @@ export function indexText (text: string) {
   return { text, count, offsets }
 }
 
-/** The lines around the one named, with tabs expanded and shared indent cut.
- * Only the external window needs tokens. Terminal cards use the engine's highlighter. */
-export function excerptOf (file: ReturnType<typeof indexText>, language: Language, line: number | undefined, rows: number, tokens: boolean): Excerpt | undefined {
+/** The lines around the one named, with tabs expanded and shared indent cut. */
+export function excerptOf (file: ReturnType<typeof indexText>, language: Language, line: number | undefined, rows: number): Excerpt | undefined {
   if (!file) return undefined
   const { text, count, offsets } = file
   const mark = line !== undefined && line >= 1 && line <= count ? line : 0
@@ -160,5 +159,5 @@ export function excerptOf (file: ReturnType<typeof indexText>, language: Languag
   while (shown.length > 1 && shown.at(-1) === '' && first + shown.length - 1 !== mark) shown.pop()
   const indent = Math.min(...shown.filter(row => row !== '').map(row => row.length - row.trimStart().length))
   const source = shown.map(row => row.slice(indent).slice(0, LINE_CHARS)).join('\n')
-  return { language: language.name, count, first, mark, source, height: shown.length, ...(tokens && { lines: tokenize(source, language.grammar) }) }
+  return { language: language.name, count, first, mark, source, lines: tokenize(source, language.grammar) }
 }

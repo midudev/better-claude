@@ -217,14 +217,14 @@ test('a path with a line names it; a file of code or text is known by its name, 
 
 test('a preview shows the first lines, or those around the one named, that one marked and the shared indent cut', () => {
   const ts = languageOf(SOURCE)!
-  expect(excerptOf(indexText(CODE), ts, undefined, 3, true)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
-  const around = excerptOf(indexText(CODE), ts, 5, 3, true)!
+  expect(excerptOf(indexText(CODE), ts, undefined, 3)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
+  const around = excerptOf(indexText(CODE), ts, 5, 3)!
   expect(around).toMatchObject({ first: 4, mark: 5, source: 'export async function start (port: number) {\n  const server = await run(port)\n  return server' })
-  expect(excerptOf(indexText('    a\n\tb\n      c'), ts, undefined, 5, true)!.source).toBe('  a\nb\n    c')
+  expect(excerptOf(indexText('    a\n\tb\n      c'), ts, undefined, 5)!.source).toBe('  a\nb\n    c')
   // Past its end, the line names nothing; a file with a NUL, or none, shows no lines.
-  expect(excerptOf(indexText(CODE), ts, 99, 3, true)).toMatchObject({ first: 1, mark: 0 })
-  expect(excerptOf(indexText('G\u0000\u0000x'), ts, undefined, 3, true)).toBeUndefined()
-  expect(excerptOf(indexText('\n  \n'), ts, undefined, 3, true)).toBeUndefined()
+  expect(excerptOf(indexText(CODE), ts, 99, 3)).toMatchObject({ first: 1, mark: 0 })
+  expect(excerptOf(indexText('G\u0000\u0000x'), ts, undefined, 3)).toBeUndefined()
+  expect(excerptOf(indexText('\n  \n'), ts, undefined, 3)).toBeUndefined()
 })
 
 test('wraps as the engine does: a path that does not fit moves down; one longer than a row is cut after a folder', () => {
@@ -523,7 +523,7 @@ test('an excerpt near EOF keeps CRLF line numbers and counts the final untermina
   const text = 'first\r\n'.repeat(10000) + 'second\r\nlast'
   const ts = languageOf('a.ts')!
   for (const ending of ['', '\r\n']) {
-    expect(excerptOf(indexText(text + ending), ts, 10002, 3, true)).toMatchObject({
+    expect(excerptOf(indexText(text + ending), ts, 10002, 3)).toMatchObject({
       count: 10002, first: 10000, mark: 10002, source: 'first\nsecond\nlast'
     })
   }
@@ -538,13 +538,12 @@ test('links to different lines of a file each keep their line, and read no file'
   expect(w.reads).toEqual([])
 })
 
-test('card excerpts across index boundaries leave highlighting to the terminal', () => {
+test('an excerpt across index boundaries starts at the right line and tokenizes each of its lines', () => {
   const file = indexText(Array.from({ length: 1025 }, (_, i) => String(i + 1)).join('\r\n'))
   for (const mark of [256, 257, 259, 514, 515, 1025]) {
-    const card = excerptOf(file, languageOf(SOURCE)!, mark, 8, false)!
-    expect(card.source.split('\n')[mark - card.first]).toBe(String(mark))
-    expect(card.lines).toBeUndefined()
-    expect(card.height).toBe(8)
+    const excerpt = excerptOf(file, languageOf(SOURCE)!, mark, 8)!
+    expect(excerpt.source.split('\n')[mark - excerpt.first]).toBe(String(mark))
+    expect(excerpt.lines).toHaveLength(8)
   }
 })
 

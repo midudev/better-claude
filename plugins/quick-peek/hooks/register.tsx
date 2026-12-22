@@ -124,7 +124,7 @@ async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | 
   // Another link to exactly the same line may have finished on this same read.
   const cached = excerpts.get(key)
   if (cached !== undefined) return cached
-  const excerpt = excerptOf(file, language, line, rows, true) ?? null
+  const excerpt = excerptOf(file, language, line, rows) ?? null
   if (excerpts.size >= PLANS) excerpts.delete(excerpts.keys().next().value!)
   excerpts.set(key, excerpt)
   return excerpt
@@ -140,7 +140,7 @@ async function codeOf ($: Engine, path: string, stat: FsStat, line: number | und
   for (let rows = WINDOW_LINES; rows > 0; rows--) {
     const code = await excerptAt($, path, stat, line, reads, rows)
     if (!code) return undefined
-    const { source, height, ...shown } = code
+    const { source, ...shown } = code
     const json = JSON.stringify(shown)
     if (json.length <= CODE_CHARS) return json
   }
