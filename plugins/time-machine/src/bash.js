@@ -16,6 +16,7 @@ const WRITES = /[>`]|[$<]\(|\b(?:tee|xargs)\b|\s-(?:delete|exec|execdir|ok|okdir
 // fd and tree take their short options together, or with the value attached: `fd -Hx rm`, `tree -ao f`
 const CLUSTERED = /(?:^|[|;&\n])\s*(?:fd|tree)\s(?:[^|;&\n]*\s)?-[A-Za-z]*[xXo]/
 // Redirections that write nothing: an error stream into the output, or anything into /dev/null
+// Match the whole target. Other whitespace such as a carriage return can be part of a filename.
 const HARMLESS = /(?:\d?>&\d|\d?>[ \t]*\/dev\/null)(?=$|[ \t\n|;&)])/g
 
 /** @param {string} command */

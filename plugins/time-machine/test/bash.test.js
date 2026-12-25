@@ -15,17 +15,20 @@ describe('readOnly', () => {
     for (const command of ['echo hi >/dev/null', 'echo hi 2>&1 | head', 'ls 2>/dev/null&& pwd']) {
       assert.equal(readOnly(command), true, command)
     }
-    for (const target of ['/dev/null.txt', '/dev/null_copy', '/dev/null/out', '&1file', '&12']) {
+    for (const target of ['/dev/null.txt', '/dev/null_copy', '/dev/null/out', '/dev/null\r', '&1file', '&12']) {
       assert.equal(readOnly('echo hi >' + target), false, target)
     }
+    assert.equal(readOnly('echo hi' + ' '.repeat(40000) + '>/dev/null.txt'), false)
   })
 
   test('only known read-only forms of git reflog skip the snapshot', () => {
     for (const args of ['', 'show HEAD', 'list', 'exists refs/heads/main', '-n 5']) {
       assert.equal(readOnly('git reflog ' + args), true, args)
     }
-    for (const action of ['expire', 'delete', 'drop', 'write', "'expire'", '"delete"', '\\drop', "exp'i're", '$action', '${x:=expire}']) {
-      assert.equal(readOnly('ls && git -C repo reflog ' + action + ' --all'), false, action)
+    for (const args of ['expire --expire=now --all', 'delete HEAD@{0}', 'drop HEAD@{0}', 'write HEAD old new message',
+      "'expire' --all", '"delete" HEAD@{0}', '\\drop', "exp'i're --all", '$action --all', '${x:=expire} --all']) {
+      assert.equal(readOnly('git reflog ' + args), false, args)
+      assert.equal(readOnly('ls && git -C repo reflog ' + args), false, args)
     }
   })
 
