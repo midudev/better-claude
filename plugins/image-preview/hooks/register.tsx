@@ -93,6 +93,7 @@ type Command = { argv: string[]; env?: Record<string, string> }
 const TOOLS: Record<Platform, Tool[]> = { macos: ['sips', 'magick', 'convert'], linux: ['magick', 'convert'], windows: ['magick', 'powershell'], other: ['magick', 'convert'] }
 // The converter that worked here.
 let tool: Tool | undefined
+let windowsMagick: Promise<string | undefined> | undefined
 // Where a card opens in a window of its own, by the pointer: the system whose program shows it.
 // Unset, the terminal draws the card. And the window open now, if any.
 let windowing: Platform | undefined
@@ -101,6 +102,7 @@ let window: { id: number; isOpen: boolean } | undefined
 const thumbs = new Map<number, Pixels>()
 let loading = new Set<number>()
 const failed = new Set<number>()
+const withoutWindow = new Set<number>()
 const cells = new Map<string, string>()
 // The PNG bytes, base64, sent to a terminal that is not known to read files, by id.
 const views = new Map<number, string>()
@@ -146,11 +148,17 @@ function wslOf ($: Engine) {
 }
 
 /**
- * A PowerShell command as WSL runs it: as `powershell.exe`, its variables crossing over through
- * WSLENV, the paths among them (`/p`) turned into their Windows form. Elsewhere, as it is.
+ * Use the system PowerShell on Windows. In WSL its variables cross over through
+ * WSLENV, the paths among them (/p) turned into their Windows form.
  */
 async function crossing ($: Engine, command: Command): Promise<Command> {
-  if (command.argv[0] !== 'powershell' || !(await wslOf($))) return command
+  if (command.argv[0] !== 'powershell') return command
+  if (!(await wslOf($))) {
+    const configured = await $.env.get('SystemRoot')
+    const root = configured && /^[a-z]:[\\/]/i.test(configured) ? configured.replace(/[\\/]+$/, '') : 'C:\\Windows'
+    const program = `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+    return { ...command, argv: [program, ...command.argv.slice(1)] }
+  }
   const names = Object.keys(command.env ?? {}).map(name => (/^IMAGE_PREVIEW_(FILE|OUT)$/.test(name) ? `${name}/p` : name))
   const inherited = await $.env.get('WSLENV')
   return { argv: ['powershell.exe', ...command.argv.slice(1)], env: { ...command.env, WSLENV: [inherited, ...names].filter(Boolean).join(':') } }
@@ -165,6 +173,9 @@ async function follow ($: Engine) {
     rows.clear()
     cachedOrder = undefined
     cachedOrderSeen = -1
+    isBatching = true
+    seenAtLastLook = 0
+    seenRows = 0
     moves++
   }
   sessionId = id
@@ -176,9 +187,10 @@ async function follow ($: Engine) {
   making = undefined
   thumbs.clear()
   failed.clear()
+  withoutWindow.clear()
   cells.clear()
   views.clear()
-  await update($, pictures, () => ({}))
+  await Promise.all([update($, pictures, () => ({})), update($, draft, () => [])])
   await change($, () => null)
 }
 
@@ -211,7 +223,7 @@ async function sessionFolder ($: Engine) {
   }
   // A project path too long for a folder name gets a hash after it: look for the session instead.
   for (const entry of await $.fs.list(root).catch(() => [])) {
-    if (entry.kind === 'dir' && (await $.fs.exists(`${root}/${entry.name}/${id}/images`))) {
+    if (entry.kind === 'dir' && !entry.isLink && (await $.fs.exists(`${root}/${entry.name}/${id}/images`))) {
       return remember(entry.name)
     }
   }
@@ -224,12 +236,27 @@ async function sessionFolder ($: Engine) {
   }
 }
 
+async function isDirectory ($: Engine, path: string) {
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  return stat?.kind === 'dir' && !stat.isLink
+}
+
+// isLink describes only the last component. Recheck the parents on a click too:
+// the folder can have changed since the thumbnail was made.
+async function hasImages ($: Engine, session: string) {
+  const project = session.slice(0, session.lastIndexOf('/'))
+  return temp !== undefined && await isDirectory($, temp) && await isDirectory($, project) &&
+    await isDirectory($, session) && await isDirectory($, `${session}/images`)
+}
+
 async function imageFiles ($: Engine) {
   const files = new Map<string, string>()
   const found = await sessionFolder($)
-  if (found) {
-    for (const { name } of await $.fs.list(`${found}/images`).catch(() => [])) {
-      const id = /^(\d+)\.[a-z]+$/.exec(name)?.[1]
+  if (found && await hasImages($, found)) {
+    // Clicks open the original in its associated application, even if conversion failed.
+    for (const { name, kind, isLink } of await $.fs.list(`${found}/images`).catch(() => [])) {
+      if (kind !== 'file' || isLink) continue
+      const id = /^(\d+)\.(?:png|jpe?g|gif|webp)$/i.exec(name)?.[1]
       if (id && !files.has(id)) files.set(id, `${found}/images/${name}`)
     }
   }
@@ -246,12 +273,32 @@ async function fileOf ($: Engine, id: number) {
   }
 }
 
+// A bare executable name on Windows can resolve in the project. Look only in
+// absolute directories from PATH, falling back to the built-in converter.
+async function findMagick ($: Engine) {
+  const path = await $.env.get('PATH') ?? await $.env.get('Path') ?? ''
+  for (const part of path.split(';')) {
+    const dir = part.trim().replace(/^"|"$/g, '').replace(/[\\/]+$/, '')
+    if (!/^[a-z]:[\\/]/i.test(dir)) continue
+    const program = `${dir}\\magick.exe`
+    if (await $.fs.exists(program).catch(() => false)) return program
+  }
+  return undefined
+}
+
 /** Runs the first converter that works here, and remembers it. */
-async function convert ($: Engine, commandOf: (tool: Tool) => Command) {
+async function convert ($: Engine, file: string, out: string, format: 'bmp' | 'png', side?: string) {
+  await checkOutput($, out)
   // Under WSL, Windows' PowerShell converts where ImageMagick is not installed.
-  const tools = (await wslOf($)) ? [...TOOLS.linux, 'powershell' as const] : TOOLS[await platformOf($)]
-  for (const name of tool ? [tool] : tools) {
-    const { argv, env } = await crossing($, commandOf(name))
+  const system = await platformOf($)
+  const tools = (await wslOf($)) ? [...TOOLS.linux, 'powershell' as const] : TOOLS[system]
+  for (const name of tool ? [tool, ...tools.filter(name => name !== tool)] : tools) {
+    const { argv, env } = await crossing($, shrink(name, file, out, format, side))
+    if (system === 'windows' && name === 'magick') {
+      const program = await (windowsMagick ??= findMagick($))
+      if (!program) continue
+      argv[0] = program
+    }
     const result = await $.process.run(argv, env && { env }).catch(() => undefined)
     if (result?.exitCode === 0) {
       tool = name
@@ -276,8 +323,11 @@ function shrink (tool: Tool, file: string, out: string, format: 'bmp' | 'png', s
 
 /** Makes the mod's cache folder. */
 async function createFolder ($: Engine, path: string) {
-  if ((await platformOf($)) !== 'windows') await $.process.run(['mkdir', '-p', path])
-  else await $.process.run(powershell('New-Item -ItemType Directory -Force -Path $env:IMAGE_PREVIEW_OUT | Out-Null'), { env: { IMAGE_PREVIEW_OUT: path } })
+  const command: Command = (await platformOf($)) === 'windows'
+    ? await crossing($, { argv: powershell('New-Item -ItemType Directory -Force -ErrorAction Stop -Path $env:IMAGE_PREVIEW_OUT | Out-Null'), env: { IMAGE_PREVIEW_OUT: path } })
+    : { argv: ['mkdir', '-p', path] }
+  const result = await $.process.run(command.argv, { env: command.env })
+  if (result.exitCode !== 0) throw new Error('could not create the preview folder')
 }
 
 function makeFolder ($: Engine, path: string) {
@@ -290,8 +340,19 @@ function makeFolder ($: Engine, path: string) {
   return done
 }
 
+// Converters write outside the engine's filesystem API. Refuse a redirected cache or
+// destination, including a dangling link. Only a genuinely missing output may be created.
+async function checkOutput ($: Engine, out: string) {
+  const cache = out.slice(0, out.lastIndexOf('/'))
+  if (!folder || cache !== `${folder}/image-preview` || !await isDirectory($, cache)) throw new Error('invalid preview folder')
+  const stat = await $.fs.stat(out, { resolve: true }).catch(error => {
+    if (!/ failed: ENOENT$/.test(String(error))) throw error
+  })
+  if (stat && (stat.isLink || stat.kind !== 'file')) throw new Error('invalid preview file')
+}
+
 async function decode ($: Engine, file: string, out: string): Promise<Pixels> {
-  const isConverted = await convert($, name => shrink(name, file, out, 'bmp', String(SOURCE_PIXELS)))
+  const isConverted = await convert($, file, out, 'bmp', String(SOURCE_PIXELS))
   if (!isConverted) throw new Error('needs sips (macOS), ImageMagick or PowerShell (Windows) to read it')
   const { base64 } = await $.fs.read(out, { as: 'bytes' })
   return parseBmp(Uint8Array.fromBase64(base64))
@@ -300,12 +361,12 @@ async function decode ($: Engine, file: string, out: string): Promise<Pixels> {
 /** A PNG of the picture for the terminal to draw itself: the file, or a copy converted beside the cache. */
 async function pngOf ($: Engine, file: string, out: string) {
   if (file.endsWith('.png')) return file
-  return (await convert($, name => shrink(name, file, out, 'png'))) ? out : undefined
+  return (await convert($, file, out, 'png')) ? out : undefined
 }
 
 /** The picture shrunk to a PNG, base64, for a terminal sent the bytes: none past what one may take. */
 async function viewOf ($: Engine, file: string, out: string) {
-  const isConverted = await convert($, name => shrink(name, file, out, 'png', `${VIEW_PIXELS}>`))
+  const isConverted = await convert($, file, out, 'png', `${VIEW_PIXELS}>`)
   if (!isConverted || (await $.fs.stat(out)).size > VIEW_BYTES) return undefined
   return (await $.fs.read(out, { as: 'bytes' })).base64
 }
@@ -325,9 +386,10 @@ async function load ($: Engine, id: number) {
       file = await fileOf($, id)
     }
     if (loading !== loadingIn) return
-    if (!file) throw new Error(NOT_STORED)
+    if (!file || !folder) throw new Error(NOT_STORED)
 
-    const cache = `${await sessionFolder($)}/image-preview`
+    withoutWindow.delete(id)
+    const cache = `${folder}/image-preview`
     await makeFolder($, cache)
     const pixels = await decode($, file, `${cache}/${id}.bmp`)
     if (loading !== loadingIn) return
@@ -356,8 +418,15 @@ async function load ($: Engine, id: number) {
 }
 
 async function fileFor ($: Engine, id: number) {
+  const session = sessionId
   const picture = (await read($, pictures))[id]
-  return picture && !('error' in picture) ? picture.file : await fileOf($, id)
+  const cached = picture && !('error' in picture) ? picture.file : undefined
+  if (cached && (!folder || !await hasImages($, folder))) return undefined
+  const file = cached ?? await fileOf($, id)
+  if (!file) return undefined
+  const stat = await $.fs.stat(file).catch(() => undefined)
+  if (stat?.kind !== 'file' || stat.isLink || session !== await $.session.id()) return undefined
+  return file
 }
 
 /** Opens image `id` in the system's viewer: Preview on macOS, the desktop's own elsewhere. */
@@ -397,11 +466,13 @@ async function windowCommand ($: Engine, id: number): Promise<Command | undefine
   if (windowing === 'macos') return { argv: ['osascript', '-l', 'JavaScript', '-e', MACOS], env }
   if (windowing === 'windows') return crossing($, { argv: powershell(WINDOWS), env })
   // Tk reads a PNG: the picture shrunk to one, once.
-  const cache = `${await sessionFolder($)}/image-preview`
+  if (!folder) return undefined
+  const cache = `${folder}/image-preview`
   const out = `${cache}/${id}.window.png`
-  if (!(await $.fs.exists(out))) {
+  if (await $.fs.exists(out)) await checkOutput($, out)
+  else {
     await makeFolder($, cache)
-    if (!(await convert($, name => shrink(name, file, out, 'png', `${WINDOW_SIZE}>`)))) return undefined
+    if (!(await convert($, file, out, 'png', `${WINDOW_SIZE}>`))) return undefined
   }
   return { argv: ['python3', '-I', '-c', LINUX], env: { ...env, IMAGE_PREVIEW_FILE: out } }
 }
@@ -416,19 +487,24 @@ async function openWindow ($: Engine, id: number) {
   closeWindow()
   const opening = { id, isOpen: true }
   window = opening
-  const command = await windowCommand($, id)
+  const command = await windowCommand($, id).catch(() => undefined)
+  if (!opening.isOpen) return
+  if (!command) {
+    // Missing or still being written. The next image can still use the window.
+    withoutWindow.add(id)
+    await change($, now => now?.edge === 'window' && now.id === id ? placeFor(id, now.target) : now)
+    return
+  }
   let isShown = false
   let said = ''
-  if (command && opening.isOpen) {
-    try {
-      for await (const { text } of $.process.spawn(command)) {
-        if (said.length < 2000) said += text
-        if (/^shown$/m.test(text)) isShown = true
-        if (!opening.isOpen) break
-      }
-    } catch (error) {
-      said += error instanceof Error ? error.message : String(error)
+  try {
+    for await (const { text } of $.process.spawn(command)) {
+      if (said.length < 2000) said += text.slice(0, 2000 - said.length)
+      if (!isShown && /^shown\r?$/m.test(said)) isShown = true
+      if (!opening.isOpen) break
     }
+  } catch (error) {
+    said += error instanceof Error ? error.message : String(error)
   }
   if (window === opening) window = undefined
   if (isShown || !opening.isOpen) return
@@ -566,12 +642,19 @@ async function check ($: Engine, requestId: string, id: number) {
 async function stepDown ($: Engine) {
   if (graphics === 'file') {
     graphics = 'bytes'
-    const cache = `${await sessionFolder($)}/image-preview`
+    const loadingIn = loading
+    const session = folder
+    if (!session || !await hasImages($, session) || loadingIn !== loading) return
+    const cache = `${session}/image-preview`
     const sent: Record<string, Picture> = {}
     for (const [key, picture] of Object.entries(await read($, pictures))) {
       if ('error' in picture) continue
+      const source = await $.fs.stat(picture.file).catch(() => undefined)
+      if (loadingIn !== loading) return
+      if (source?.kind !== 'file' || source.isLink) continue
       const out = `${cache}/${key}.view.png`
       const view = await viewOf($, picture.file, out).catch(() => undefined)
+      if (loading !== loadingIn) return
       if (view) views.set(Number(key), view)
       sent[key] = view ? { ...picture, png: out } : picture
     }
@@ -640,7 +723,7 @@ function transcriptOrder () {
  * holds a card. The rows counted are the rows the mod knows of, so a count is never too high.
  */
 function placeOf (id: number, target: string, prompt?: string): Shown | null {
-  if (windowing) return { id, target, host: null, rows: 0, edge: 'window' }
+  if (windowing && !withoutWindow.has(id)) return { id, target, host: null, rows: 0, edge: 'window' }
   const order = transcriptOrder()
   const showing = [...rows]
     .filter(([, row]) => !!row.onScreen)
@@ -811,7 +894,7 @@ export const register: Register = (on, options) => {
     const data = e.data as { isOver?: unknown; isClicked?: unknown } | null
     // Clicked, the image opens in its viewer, over which a card left open would stand.
     if (data?.isClicked === true) {
-      void openImage($, Number(chip[2]))
+      void openImage($, Number(chip[2])).catch(() => undefined)
       await change($, () => null)
       return result
     }

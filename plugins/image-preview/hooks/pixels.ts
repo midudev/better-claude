@@ -28,9 +28,11 @@ export function parseBmp (bytes: Uint8Array): Pixels {
   const compression = view.getUint32(30, true)
   const height = Math.abs(signedHeight)
 
+  if (headerSize < 40 || offset < 14 + headerSize || view.getUint16(26, true) !== 1) throw new Error('an invalid BMP header')
   if (width <= 0 || height === 0) throw new Error('an empty BMP')
   if (bits !== 24 && bits !== 32) throw new Error(`a ${bits}-bit BMP`)
   if (compression !== 0 && compression !== 3) throw new Error('a compressed BMP')
+  if (compression === 3 && (bits !== 32 || offset < 66)) throw new Error('invalid BMP bitfields')
 
   const stride = Math.ceil((width * bits) / 32) * 4
   if (offset + stride * height > bytes.length) throw new Error('a truncated BMP')

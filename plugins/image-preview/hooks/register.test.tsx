@@ -70,14 +70,23 @@ function world (
     const stdout = e.argv[0] === 'id' ? '501\n' : e.argv[0] === 'uname' ? `${system}\n` : e.argv[0] === 'wslpath' ? `${windowsPath(e.argv[2]!)}\n` : ''
     return { value: { exitCode: missing.includes(e.argv[0]!) ? 127 : 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('fs.exists', ($, e) => ({ value: posix(e.path) === `${temp}/-project-app/${session.id}/images` && session.id === 's-1' }))
+  on('fs.exists', ($, e) => ({
+    value: posix(e.path).endsWith('/ImageMagick/magick.exe') || (posix(e.path) === `${temp}/-project-app/${session.id}/images` && session.id === 's-1')
+  }))
   const listings: string[] = []
+  const links = new Set<string>()
   on('fs.list', ($, e) => {
     listings.push(posix(e.path))
     if (posix(e.path) !== `${folder}/images`) return { value: [] }
-    return { value: Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false })) }
+    return { value: Object.entries(files).map(([name, size]) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: links.has(name) })) }
   })
-  on('fs.stat', ($, e) => ({ value: { kind: 'file' as const, size: files[posix(e.path).split('/').pop()!] ?? 0, mtimeMs: 0, isLink: false } }))
+  on('fs.stat', ($, e) => {
+    const path = posix(e.path)
+    const name = path.split('/').pop()!
+    if (name.endsWith('.bmp') && !links.has(name)) return { deny: 'stat failed: ENOENT' }
+    const dir = path === temp || path === `${temp}/-project-app` || path === folder || path === `${folder}/images` || path === `${folder}/image-preview`
+    return { value: { kind: dir ? 'dir' : 'file', size: files[name] ?? 0, mtimeMs: 0, isLink: links.has(name) } }
+  })
   on('fs.read', ($, e) => ({ value: { base64: posix(e.path).endsWith('.png') ? PNG : bmp([[RED, RED], [BLUE, BLUE]]).toBase64() } }))
   on('prompt.submit', ($, e) => ({ text: e.text }))
   // A window's program: it says `shown` (or an error), then `.` every tenth of a second till it is ended.
@@ -111,7 +120,7 @@ function world (
     const denied = deny(e.source)
     return { value: denied === undefined ? {} : { deny: denied } }
   })
-  return { clock, runs, runEnvs, box, session, windows, blits, listings }
+  return { clock, runs, runEnvs, box, session, windows, blits, listings, links }
 }
 
 type Drawn = RenderElement & { children?: Drawn[]; props?: { key?: string } }
@@ -304,6 +313,59 @@ test('a sent prompt whose image was never stored is drawn as the engine draws it
   await w.clock.advance(5000)
   expect(await message.drawn()).toMatchObject({ type: 'Box', props: { key: 'engine' } })
 })
+
+test('an empty draft after /clear removes chips from the previous conversation', cells, async ($, on) => {
+  const w = world(on, { draft: '[Image #1]' })
+  await startSession($)
+  await w.clock.settle()
+  const ui = await band($)
+  expect(await ui.find({ key: 'chip:1' })).toBeDefined()
+  await $.session.end({ reason: 'clear', sessionId: 's-1', resume: { id: 's-1' } })
+  w.session.id = 's-2'
+  w.box.text = ''
+  await w.clock.advance(500)
+  expect(await ui.find({ key: 'chip:1' })).toBeUndefined()
+})
+
+test('only regular images are candidates for the converter and viewer', cells, async ($, on) => {
+  const files = { '1.txt': 20, '1.jpg': 30, '1.webp': 40 }
+  const w = world(on, { draft: '[Image #1]', files })
+  w.links.add('1.jpg')
+  await startSession($)
+  await w.clock.settle()
+  expect(w.runs.filter(argv => argv[0] === 'sips').map(argv => argv[6])).toEqual([`${FOLDER}/images/1.webp`])
+
+  // The file may have changed since we made the thumbnail.
+  w.links.add('1.webp')
+  const ui = await band($)
+  await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left', in: 'chip:1' })
+  await ui.pointer({ type: 'up', x: 2, y: 0, button: 'left', in: 'chip:1' })
+  await w.clock.settle()
+  expect(w.runs.some(argv => argv[0] === 'open')).toBe(false)
+})
+
+test('a cached thumbnail does not open a file through a redirected parent', cells, async ($, on) => {
+  const w = world(on, { draft: '[Image #1]' })
+  await startSession($)
+  await w.clock.settle()
+  expect(w.runs.some(argv => argv[0] === 'sips')).toBe(true)
+  w.links.add('images')
+  const ui = await band($)
+  await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left', in: 'chip:1' })
+  await ui.pointer({ type: 'up', x: 2, y: 0, button: 'left', in: 'chip:1' })
+  await w.clock.settle()
+  expect(w.runs.some(argv => argv[0] === 'open')).toBe(false)
+})
+
+for (const name of ['claude-501', '-project-app', 's-1', 'images', 'image-preview', '1.bmp']) {
+  test(`never converts through a symbolic link at ${name}`, cells, async ($, on) => {
+    const w = world(on, { draft: '[Image #1]' })
+    w.links.add(name)
+    await startSession($)
+    await w.clock.advance(5000)
+    expect(w.runs.some(argv => argv[0] === 'sips')).toBe(false)
+  })
+}
 
 test('after /clear the new session reads its images again', cells, async ($, on) => {
   const w = world(on, { draft: '[Image #1]' })
@@ -645,6 +707,18 @@ test('moving from one image to the next ends the first window and opens the next
   expect(w.windows.map(opened => [opened.env.IMAGE_PREVIEW_FILE, opened.isEnded])).toEqual([[`${FOLDER}/images/1.png`, true], [`${FOLDER}/images/2.png`, false]])
 })
 
+test('one missing file does not disable the window for every other image', async ($, on) => {
+  const w = world(on, { draft: '[Image #9] [Image #1]' })
+  await startSession($)
+  await w.clock.advance(5000)
+  const ui = await band($)
+  await point(ui, 'chip:9')
+  await w.clock.advance(100)
+  await point(ui, 'chip:1')
+  await w.clock.advance(100)
+  expect(w.windows[0]?.env.IMAGE_PREVIEW_FILE).toBe(`${FOLDER}/images/1.png`)
+})
+
 test('a system that shows no window has the terminal draw the card', async ($, on) => {
   const w = world(on, { draft: '[Image #1]', window: 'error' })
   await startSession($)
@@ -694,6 +768,7 @@ test('on Linux with no display the terminal draws the card', async ($, on) => {
 
 // %TEMP%, as a path the engine under test (on macOS or Linux) can resolve.
 const TEMP = '/Users/me/AppData/Local/Temp'
+const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 
 test('on Windows the window is PowerShell\'s, the images found under %TEMP%\\claude, never converted by the system\'s convert', async ($, on) => {
   const w = world(on, { draft: '[Image #1]', system: '', temp: `${TEMP}/claude`, env: { OS: 'Windows_NT', TEMP } })
@@ -702,9 +777,30 @@ test('on Windows the window is PowerShell\'s, the images found under %TEMP%\\cla
   const ui = await band($)
   await point(ui, 'chip:1')
   await w.clock.advance(100)
-  expect(w.windows[0]!.argv.slice(0, 6)).toEqual(['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand'])
+  expect(w.windows[0]!.argv.slice(0, 6)).toEqual([POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand'])
   expect(w.windows[0]!.env.IMAGE_PREVIEW_FILE).toBe(`${TEMP}/claude/-project-app/s-1/images/1.png`)
   expect(w.runs.some(argv => argv[0] === 'id' || argv[0] === 'convert' || argv[0] === 'mkdir')).toBe(false)
+})
+
+test('on Windows directory creation, conversion and display use the system PowerShell', async ($, on) => {
+  const env = { OS: 'Windows_NT', TEMP, SystemRoot: 'D:\\Windows\\', PATH: '.;ImageMagick' }
+  const w = world(on, { draft: '[Image #1]', system: '', temp: `${TEMP}/claude`, env })
+  await startSession($)
+  await w.clock.settle()
+  await point(await band($), 'chip:1')
+  await w.clock.advance(100)
+  const program = 'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+  expect(w.runs.some(argv => argv[0] === 'magick')).toBe(false)
+  expect(w.runs.filter(argv => argv.includes('-EncodedCommand')).map(argv => argv[0])).toEqual([program, program])
+  expect(w.windows[0]!.argv[0]).toBe(program)
+})
+
+test('Windows uses an absolute ImageMagick path when installed', async ($, on) => {
+  const env = { OS: 'Windows_NT', TEMP, PATH: '.;ImageMagick;"C:\\Program Files\\ImageMagick\\"' }
+  const w = world(on, { draft: '[Image #1]', system: '', temp: `${TEMP}/claude`, env })
+  await startSession($)
+  await w.clock.settle()
+  expect(w.runs.some(argv => argv[0] === 'C:\\Program Files\\ImageMagick\\magick.exe')).toBe(true)
 })
 
 test('on Windows the images are found under CLAUDE_CODE_TMPDIR\\claude when it is set', async ($, on) => {
@@ -728,7 +824,7 @@ test('on Windows a click opens the image in its own viewer', async ($, on) => {
   // Through the shell, never a new Explorer: `explorer <file>` leaves its process behind.
   expect(w.runs.some(argv => /^explorer/i.test(argv[0]!))).toBe(false)
   expect(OPEN_FILE).toBe('Invoke-Item -LiteralPath $env:IMAGE_PREVIEW_FILE')
-  const at = w.runs.findIndex(argv => argv.join(' ') === powershell(OPEN_FILE).join(' '))
+  const at = w.runs.findIndex(argv => argv.join(' ') === [POWERSHELL, ...powershell(OPEN_FILE).slice(1)].join(' '))
   expect(at).toBeGreaterThanOrEqual(0)
   expect(w.runEnvs[at]).toEqual({ IMAGE_PREVIEW_FILE: '\\Users\\me\\AppData\\Local\\Temp\\claude\\-project-app\\s-1\\images\\1.png' })
 })
@@ -803,6 +899,7 @@ test('a BMP whose channel mask takes all 32 bits is read, not looped over foreve
   view.setUint32(14, 56, true)
   view.setInt32(18, 1, true)
   view.setInt32(22, 1, true)
+  view.setUint16(26, 1, true)
   view.setUint16(28, 32, true)
   view.setUint32(30, 3, true)
   view.setUint32(54, 0xffffffff, true)
