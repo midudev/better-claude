@@ -6,7 +6,7 @@ import type { On } from 'claude-code'
 import { excerptOf, indexText, languageOf, tokenize } from './code'
 import { blocks, inline, items, wrap } from './markdown'
 import { lineOf, nameOf, pathOfSpan, pathsIn, resolve } from './paths'
-import { SHELL_HELPER_FILE, WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, buildName, encodedCommand, explorer, powershell } from './window'
+import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, buildName, encodedCommand, explorer, powershell } from './window'
 
 const VIDEO = '/Users/ana/videos/borrador.mp4'
 const FOLDER = '/Users/ana/videos'
@@ -192,9 +192,9 @@ test('on Windows, the running shell is asked through PowerShell, never a new Exp
   expect(script).toContain('ShowWindowAsync(window')
   expect(script).not.toMatch(/\bShowWindow\(/)
   expect(script).toContain('[QuickPeekShell]::Deadline(')
-  // The helper's file is named by what it holds, and every path is taken as written.
-  expect(SHELL_HELPER_FILE).toMatch(/^quick-peek-shell-[0-9a-f]{8}\.dll$/)
-  expect(script).toContain(`Join-Path $env:TEMP '${SHELL_HELPER_FILE}'`)
+  // Compile only the bundled helper, even if an old DLL is still in the temp folder.
+  expect(script).not.toMatch(/-OutputAssembly|Add-Type\s+-(?:Literal)?Path|quick-peek-shell-.*\.dll/i)
+  expect(script).toContain('Add-Type -TypeDefinition $source')
   expect(script).not.toMatch(/(Test-Path|Add-Type|Invoke-Item|Remove-Item) (-Path )?\$/)
   // Opening is asked as '1' alone: another value left in the environment selects.
   expect(script).toContain("$isOpening = $env:QUICK_PEEK_OPEN -eq '1'")

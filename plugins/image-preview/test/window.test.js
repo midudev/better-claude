@@ -1,14 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WINDOWS } from '../hooks/window.ts'
 
+test('Windows compiles the bundled popup without reusing a DLL from the temp folder', () => {
+  assert.doesNotMatch(WINDOWS, /-OutputAssembly|Add-Type\s+-(?:Literal)?Path|image-preview-popup-.*\.dll/i)
+  assert.match(WINDOWS, /Add-Type .*?-TypeDefinition @'\npublic class ImagePreviewPopup/)
+})
+
 test('Windows creates a per-monitor popup and fits the picture at the pointer’s scale', { skip: process.platform !== 'win32' }, t => {
   const temp = mkdtempSync(join(tmpdir(), 'image-preview-'))
   t.after(() => rmSync(temp, { recursive: true, force: true }))
+  const stale = join(temp, 'image-preview-popup-2.dll')
+  writeFileSync(stale, 'incomplete')
 
   // Build the real form without showing it. Check its native DPI mode, then exercise the
   // layout with synthetic monitors so the runner only needs a single display.
@@ -50,4 +57,5 @@ Write-Output 'ok'
   assert.ifError(result.error)
   assert.equal(result.status, 0, result.stderr || result.stdout)
   assert.equal(result.stdout.trim(), 'ok')
+  assert.equal(readFileSync(stale, 'utf8'), 'incomplete')
 })

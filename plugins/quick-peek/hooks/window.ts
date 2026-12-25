@@ -815,9 +815,7 @@ export function encodedCommand (script: string) {
  */
 export const powershell = (script: string, root = 'C:\\Windows') => [`${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`, '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
 
-// What Windows' shell is asked through, compiled once into the temp folder and loaded from there:
-// compiling takes a second. Its file is named by what it holds, so a changed helper is never a
-// stale one loaded in its place.
+// Compile the shell helper in memory. An existing DLL in the temp folder is not trusted.
 const SHELL_HELPER = String.raw`
 using System;
 using System.Diagnostics;
@@ -875,9 +873,6 @@ function fingerprint (text: string) {
   return hash.toString(16).padStart(8, '0')
 }
 
-/** The file in the temp folder the helper is compiled into. */
-export const SHELL_HELPER_FILE = `quick-peek-shell-${fingerprint(SHELL_HELPER)}.dll`
-
 // Explorer is not started: `explorer.exe <path>` hands the window to a new Explorer process
 // (`/factory,{75dff2b7-…}`) that stays when the window is closed, ~170 MB each, one more per click,
 // and its window may come up hidden. The shell that runs is asked instead: a folder is opened by
@@ -903,13 +898,7 @@ $source = @'
 ${SHELL_HELPER}
 '@
 try {
-  $assembly = Join-Path $env:TEMP '${SHELL_HELPER_FILE}'
-  # A file a compile left cut short loads as none: it is compiled again.
-  if (Test-Path -LiteralPath $assembly) { try { Add-Type -LiteralPath $assembly } catch { Remove-Item -LiteralPath $assembly -Force -ErrorAction SilentlyContinue } }
-  if (-not ('QuickPeekShell' -as [type])) {
-    try { Add-Type -OutputAssembly $assembly -OutputType Library -TypeDefinition $source; Add-Type -LiteralPath $assembly } catch { }
-    if (-not ('QuickPeekShell' -as [type])) { Add-Type -TypeDefinition $source }
-  }
+  Add-Type -TypeDefinition $source
   [QuickPeekShell]::Deadline(15000)
   $shell = New-Object -ComObject Shell.Application
 } catch { Start-Explorer }
