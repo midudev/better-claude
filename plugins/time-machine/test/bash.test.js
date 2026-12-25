@@ -4,6 +4,13 @@ import { describe, test } from 'bun:test'
 import { readOnly } from '../src/bash.js'
 
 describe('readOnly', () => {
+  test('quoted or escaped writing options still trigger a snapshot', () => {
+    for (const command of ['find . "-delete"', "git diff '--output=patch.diff'", 'rg "--pre" tool', 'tree -\\o out.txt', "fd '-Hx' command"]) {
+      assert.equal(readOnly(command), false, command)
+    }
+    assert.equal(readOnly('find . -name "*.ts"'), true)
+  })
+
   test('only complete redirects to /dev/null or a descriptor are harmless', () => {
     for (const command of ['echo hi >/dev/null', 'echo hi 2>&1 | head', 'ls 2>/dev/null&& pwd']) {
       assert.equal(readOnly(command), true, command)

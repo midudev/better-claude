@@ -20,8 +20,16 @@ export function summary (files) {
   return files.length === 0 ? 'no files' : `${files.length} file${files.length === 1 ? '' : 's'} +${added} −${removed}`
 }
 
+/** Keep filenames on one line in the pane and in the context sent after a jump.
+ * @param {string} path
+ */
+export function displayPath (path) {
+  if (/^[\w./@+-]+$/.test(path)) return path
+  return JSON.stringify(path).replace(/[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
 /** @param {string} path */
-const shortPath = path => path.split('/').slice(-2).join('/')
+const shortPath = path => displayPath(path.split('/').slice(-2).join('/'))
 
 /**
  * The files of a change in one line, however many. One or two: each with its short path.
@@ -48,7 +56,7 @@ export function digest (files) {
     count: files.length,
     added: files.reduce((sum, file) => sum + (file.added ?? 0), 0),
     removed: files.reduce((sum, file) => sum + (file.removed ?? 0), 0),
-    groups: ranked.slice(0, GROUPS).map(([name, n]) => n > 1 ? `${name} ×${n}` : name),
+    groups: ranked.slice(0, GROUPS).map(([name, n]) => n > 1 ? `${displayPath(name)} ×${n}` : displayPath(name)),
     more: Math.max(0, ranked.length - GROUPS)
   }
 }

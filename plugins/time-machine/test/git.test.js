@@ -137,6 +137,39 @@ describe.concurrent('Git snapshots', () => {
     assert.equal((await sh('for-each-ref', REF_ROOT)).stdout.trim(), '')
   })
 
+  test('writing and pruning snapshots never follow symbolic refs outside Time Machine', async () => {
+    const { dir, sh } = await repository()
+    const repo = await locate(run, dir, 's')
+    const ref = `${REF_ROOT}/s/1`
+    const target = 'refs/tests/unrelated'
+    const head = (await sh('rev-parse', 'HEAD')).stdout.trim()
+    await sh('update-ref', target, head)
+    await sh('symbolic-ref', ref, target)
+    const { commit } = await snapshot(run, repo, ref, 'snapshot')
+    assert.equal((await sh('rev-parse', target)).stdout.trim(), head)
+    assert.equal((await sh('rev-parse', ref)).stdout.trim(), commit)
+    await sh('symbolic-ref', ref, target)
+    await prune(run, repo, Date.now() + 10_000, 1)
+    assert.equal((await sh('rev-parse', target)).stdout.trim(), head)
+  })
+
+  test('cleanup leaves a snapshot another session replaced after the listing', async () => {
+    const { dir, file, sh } = await repository()
+    const repo = await locate(run, dir, 's')
+    const ref = `${REF_ROOT}/s/1`
+    await snapshot(run, repo, ref, 'old')
+    await writeFile(file('a.txt'), 'new\n')
+    const fresh = await snapshot(run, repo, `${REF_ROOT}/s/2`, 'new')
+    const replace = async (argv, init) => {
+      const result = await run(argv, init)
+      if (argv[1] === 'for-each-ref') await pin(run, repo, ref, fresh.commit)
+      return result
+    }
+    // The transaction may abort, but it may never remove the replacement.
+    await prune(replace, repo, Date.now() + 10_000, 1).catch(() => undefined)
+    assert.equal((await sh('rev-parse', ref)).stdout.trim(), fresh.commit)
+  })
+
   test('paths with spaces and accents, binaries and renames all count', async () => {
     const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
@@ -170,6 +203,20 @@ describe.concurrent('Git snapshots', () => {
     const now = await treeOf(run, repo)
     await assert.rejects(move(run, repo, now.tree, before.tree), error => error instanceof MoveBlocked && error.paths.includes('config.local.json'))
     assert.equal(await readFile(file('config.local.json'), 'utf8'), 'precious\n')
+  })
+
+  test('a jump protects ignored paths with different casing on case-insensitive repositories', async () => {
+    const { dir, file, sh } = await repository()
+    await sh('config', 'core.ignorecase', 'true')
+    const repo = await locate(run, dir, 's')
+    await writeFile(file('Local.cfg'), 'old\n')
+    const before = await treeOf(run, repo)
+    await rm(file('Local.cfg'))
+    await writeFile(file('.gitignore'), '*.cfg\n')
+    await writeFile(file('local.cfg'), 'private\n')
+    const now = await treeOf(run, repo)
+    await assert.rejects(move(run, repo, now.tree, before.tree), error => error instanceof MoveBlocked && error.paths.includes('local.cfg'))
+    assert.equal(await readFile(file('local.cfg'), 'utf8'), 'private\n')
   })
 
   test('a jump that turns a folder back into a file refuses when the folder holds an ignored file', async () => {
@@ -219,7 +266,7 @@ describe.concurrent('Git snapshots', () => {
     assert.equal(await readFile(file('out/other.txt'), 'utf8'), 'mine\n')
   })
 
-  test('a snapshot after the first asks git in two steps, and changes in one process', async () => {
+  test('a snapshot checks ignores before staging, and changes takes one process', async () => {
     const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const before = await treeOf(run, repo)
@@ -234,7 +281,7 @@ describe.concurrent('Git snapshots', () => {
     }
     const after = await treeOf(counting, repo)
     assert.deepEqual(calls.sort(), ['add', 'ls-files', 'rev-parse', 'write-tree'])
-    assert.equal(steps, 2)
+    assert.equal(steps, 3)
     calls.length = 0
     assert.deepEqual(await changes(counting, repo, before.tree, after.tree), [{ path: 'a.txt', status: 'M', added: 1, removed: 1 }])
     assert.deepEqual(calls, ['diff'])
@@ -247,23 +294,54 @@ describe.concurrent('Git snapshots', () => {
     await snapshot(run, repo, `${REF_ROOT}/s/1`, 'before ignoring')
     await writeFile(file('.gitignore'), 'secret.env\n.env\n')
     await writeFile(file('.env'), 'KEY=SECRET\n')
-    // Hold write-tree open while the ignored paths are found. Both it and rm lock the index.
-    let writing = false
-    const slowWrite = async (argv, init) => {
-      if (argv[1] === 'rm') assert.equal(writing, false, 'git rm raced git write-tree')
-      if (argv[1] !== 'write-tree') return run(argv, init)
-      writing = true
-      await new Promise(resolve => setTimeout(resolve, 100))
-      try { return await run(argv, init) } finally { writing = false }
-    }
-    const after = await snapshot(slowWrite, repo, `${REF_ROOT}/s/2`, 'after ignoring')
+    const after = await snapshot(run, repo, `${REF_ROOT}/s/2`, 'after ignoring')
     const listed = await sh('ls-tree', '--name-only', after.tree)
     assert.equal(listed.stdout.split('\n').includes('.env'), false)
+    // Even an unreachable blob would keep the new contents in .git until garbage collection.
+    const blob = (await sh('hash-object', '.env')).stdout.trim()
+    assert.notEqual((await sh('cat-file', '-e', blob)).exitCode, 0)
     // A tracked file the .gitignore matches is still the repository's: it stays
     await sh('add', '-f', '.env')
     await sh('commit', '-qm', 'track it anyway')
     const tracked = await snapshot(run, repo, `${REF_ROOT}/s/3`, 'tracked')
     assert.equal((await sh('ls-tree', '--name-only', tracked.tree)).stdout.split('\n').includes('.env'), true)
+  })
+
+  test('an incomplete HEAD response stops the snapshot before staging', async () => {
+    const { dir } = await repository()
+    const repo = await locate(run, dir, 's')
+    const calls = []
+    const incomplete = async (argv, init) => {
+      calls.push(argv[1])
+      const result = await run(argv, init)
+      return argv[1] === 'rev-parse' ? { ...result, isStdoutTruncated: true } : result
+    }
+    await assert.rejects(treeOf(incomplete, repo), /HEAD/)
+    assert.equal(calls.includes('add'), false)
+  })
+
+  test('a file ignored before the first commit stays out of Git after an earlier snapshot', async () => {
+    const { dir, file, sh } = await repository({ commit: false })
+    const repo = await locate(run, dir, 's')
+    await writeFile(file(' local.txt'), 'public\n')
+    await treeOf(run, repo)
+    await writeFile(file('.gitignore'), '*.txt\n')
+    await writeFile(file(' local.txt'), 'private\n')
+    const { tree } = await treeOf(run, repo)
+    assert.equal((await sh('ls-tree', '--name-only', tree)).stdout.trim(), '.gitignore')
+    const blob = (await sh('hash-object', ' local.txt')).stdout.trim()
+    assert.notEqual((await sh('cat-file', '-e', blob)).exitCode, 0)
+  })
+
+  test('a deleted and recreated tracked file still belongs to the project even when ignored', async () => {
+    const { dir, file, sh } = await repository()
+    const repo = await locate(run, dir, 's')
+    await writeFile(file('.gitignore'), '*.txt\n')
+    await rm(file('a.txt'))
+    await treeOf(run, repo)
+    await writeFile(file('a.txt'), 'recreated\n')
+    const { tree } = await treeOf(run, repo)
+    assert.equal((await sh('show', `${tree}:a.txt`)).stdout, 'recreated\n')
   })
 
   test('a session that starts in the middle of a merge conflict recovers once it is resolved', async () => {

@@ -160,7 +160,7 @@ test('the first turn that changes files adds the start of the session and its en
   ])
   expect(cursor).toBe(2)
   // Each state is kept by a ref of the session; one snapshot before the turn, however many edits
-  expect(w.git.filter(argv => argv[0] === 'update-ref').map(argv => argv[1])).toEqual(['refs/time-machine/s1/1', 'refs/time-machine/s1/2'])
+  expect(w.git.filter(argv => argv[0] === 'update-ref').map(argv => argv[2])).toEqual(['refs/time-machine/s1/1', 'refs/time-machine/s1/2'])
 
   const listed = await timeline($)
   expect(listed.text).toMatch(/◉ #2 +fix the login form +~ src\/a\.ts/)
@@ -349,8 +349,8 @@ test('a reload that raced the end of a turn cannot leave two states with one id'
   }
   await startSession($)
   expect(saved(w.store).states.map(s => [s.id, s.label, s.parent])).toEqual([[1, 'start of the session', null], [2, 'first', 1], [3, 'second', 2]])
-  expect(w.git).toContainEqual(['update-ref', 'refs/time-machine/s1/3', 'c3'])
-  expect(w.git).toContainEqual(['update-ref', 'refs/time-machine/s1/2', 'c2'])
+  expect(w.git).toContainEqual(['update-ref', '--no-deref', 'refs/time-machine/s1/3', 'c3'])
+  expect(w.git).toContainEqual(['update-ref', '--no-deref', 'refs/time-machine/s1/2', 'c2'])
 
   // And the next state takes a free id, whatever the module counted before the reload
   w.disk.tree = 'E2'
@@ -493,6 +493,30 @@ test('a jump that would write over an ignored file refuses, and says which', asy
   const answer = await timeline($, '1')
   expect(answer.text).toContain('config.local.json')
   expect(w.disk.tree).toBe('E1')
+})
+
+test('a blocked jump from the pane says why and leaves the previous jump alone', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await turnOf($, 'first')
+  const ui = await pane($)
+  w.disk.diff = [['A', 'config.local.json', 1, 0]]
+  w.disk.ignored = ['config.local.json']
+  await ui.press({ key: 'row-1' })
+  expect(w.toasts.some(text => text.includes('config.local.json'))).toBe(true)
+  expect(await ui.find({ type: 'Text', text: '—' })).toBeDefined()
+  expect(w.disk.tree).toBe('E1')
+})
+
+test('a line break in a filename cannot start another line in the jump note', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  await turnOf($, 'first')
+  w.disk.diff = [['M', 'src/part\ntwo.ts', 3, 1]]
+  await timeline($, '1')
+  const note = (await prompt($)).context?.[0] ?? ''
+  expect(note).toContain('part\\ntwo.ts')
+  expect(note).not.toContain('\n')
 })
 
 test('when git fails, the tool still runs and a toast says the turn has no way back', async ($, on) => {
@@ -912,7 +936,7 @@ test('an index another session removed is seeded again before the next snapshot'
   const w = world(on)
   await startSession($)
   await turnOf($, 'first')
-  const seeds = () => w.git.filter(argv => argv[0] === 'read-tree' && argv.includes('HEAD')).length
+  const seeds = () => w.git.filter(argv => argv[0] === 'read-tree' && argv.includes(w.disk.head)).length
   const before = seeds()
   await turnOf($, 'second')
   expect(seeds()).toBe(before)
@@ -942,6 +966,6 @@ test('after a /clear or a /resume the states of the session before stay as they 
     expect(states.map(state => [state.id, state.label])).toEqual([[1, 'start of the session'], [2, `in ${id}`]])
     expect(cursor).toBe(2)
     // Its snapshots have refs of their own, never the ones before
-    expect(w.git.filter(argv => argv[0] === 'update-ref').every(argv => argv[1]!.startsWith(`refs/time-machine/${id}/`))).toBe(true)
+    expect(w.git.filter(argv => argv[0] === 'update-ref').every(argv => argv[2]!.startsWith(`refs/time-machine/${id}/`))).toBe(true)
   }
 })

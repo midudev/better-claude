@@ -45,7 +45,7 @@ Claude Code already rewinds the edits its file tools made (`Esc Esc`, `/rewind`)
 - **Your history**: snapshots are commits no branch points at, kept by refs under `refs/time-machine/<session>/<n>`. `git log` does not show them, but anything that reads every ref does: `git log --all`, `gitk --all` and the graph views (VS Code Git Graph, lazygit, Fork…) show one commit per state, branching off HEAD, with the turn's label (the first 60 characters of its prompt) as its message. `git log --exclude='refs/time-machine/*' --all` hides them. `git push --mirror` would publish them, untracked (not ignored) files and those labels included.
 - **Your HEAD and branches**: a jump moves the files, never HEAD. Going back past a commit or a checkout puts the old files back on the commit and branch you are on now, and the jump says so.
 - **Your staging area**: they are built in an index of its own per session (`.git/time-machine-<session>.index`), so what you staged stays staged.
-- **Ignored files**: `.env`, `node_modules/` and anything else `.gitignore` matches are neither saved nor put back.
+- **Ignored files**. Time Machine skips untracked files that Git ignores, including `.env` and `node_modules/` if listed in `.gitignore`. Files tracked in HEAD still belong to the snapshot even if they match an ignore rule.
 
 ## Install
 
@@ -63,6 +63,7 @@ Claude Code already rewinds the edits its file tools made (`Esc Esc`, `/rewind`)
 ## Limits
 
 - It needs a git repository; elsewhere `/timeline` says so and nothing is snapshotted.
+- The private index can inherit Git's `assume-unchanged` flag. Git may skip local edits to those files when taking a snapshot. Clear that flag before starting a session if you need to capture those edits.
 - A snapshot stores every file that is not ignored, untracked ones included. A large untracked file that is not in `.gitignore` grows `.git` until its snapshot is dropped, and a file of secrets that is not in `.gitignore` (a `.env.local`, a key) is kept in `.git` the same way: add such files to `.gitignore` before the session starts. One already snapshotted leaves the next snapshots once it is ignored, and `.git` when its snapshots are dropped and git collects them.
 - A jump waits for the turn to end, and for any tool still writing (a background agent's included): until then it refuses. It also refuses when the files it would write include an ignored one on disk, or more than can all be checked.
 - A jump puts files back, not commits: if HEAD has moved since the state (a `git commit`, a `git checkout`), the files go back and HEAD and the branch stay, so `git status` shows the old files as changes on top of the new HEAD. Nothing is lost, and the jump message warns about it.
@@ -93,7 +94,7 @@ One hooks module ([`hooks/register.tsx`](hooks/register.tsx)) over plain modules
 
 The hooks:
 
-- `tool.call` on any tool that may write (see `src/tools.js`: not Read, Grep, a Bash command that only looks or an MCP `get_`/`list_` tool): the first one of a turn writes the tree as it is before it runs (`add -A` and `write-tree` in Time Machine's own index, seeded from HEAD with `read-tree -m HEAD` whenever HEAD moves).
+- `tool.call` on any tool that may write (see `src/tools.js`: not Read, Grep, a Bash command that only looks or an MCP `get_`/`list_` tool): the first one of a turn writes the tree as it is before it runs (`add -A` and `write-tree` in Time Machine's own index, seeded from HEAD whenever it moves or a cached path matches an ignore rule, before staging any contents).
 - `turn.complete` writes the tree again. Unchanged, nothing is kept. Changed, the turn becomes a state (`commit-tree` and a ref), its parent the state holding the starting tree, or a new `start of the session` / `changes outside Claude` state when none does.
 - A jump reads the tree, keeps it as a state when it is no state's, then moves the files with `read-tree -m -u <now> <target>`: files the target lacks are removed and the rest written.
 - `prompt.submit`, after jumps, compares the tree with the one Claude's last turn left and adds one note to the prompt's `context` when they differ.

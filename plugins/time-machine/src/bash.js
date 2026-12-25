@@ -21,7 +21,10 @@ const HARMLESS = /(?:\d?>&\d|\d?>[ \t]*\/dev\/null)(?=$|[ \t\n|;&)])/g
 /** @param {string} command */
 export function readOnly (command) {
   const plain = command.replace(HARMLESS, '')
-  if (WRITES.test(plain) || CLUSTERED.test(plain)) return false
+  // Shell quoting can split a writing flag into pieces. Remove it only for the
+  // checks that can trigger a snapshot, never to accept another command.
+  const flags = plain.replace(/['"\\]/g, '')
+  if (WRITES.test(flags) || CLUSTERED.test(flags)) return false
   // A lone `&` runs two commands as much as `;` does
   const segments = plain.split(/\|\||&&|[|;&\n]/).map(part => part.trim()).filter(Boolean)
   return segments.length > 0 && segments.every(part => LOOKS.test(part) || READ_REFLOG.test(part) || LOOKS_EXACTLY.test(part))
