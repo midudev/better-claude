@@ -80,6 +80,13 @@ describe('resolveSmart', () => {
 })
 
 describe('createModelResolver', () => {
+  test('a model cannot supply new task text absent from the command', async () => {
+    for (const op of [{ op: 'add', text: 'unrelated task' }, { op: 'edit', target: 1, text: 'unrelated task' }]) {
+      const complete = async () => JSON.stringify({ ops: [op] })
+      assert.equal(await createModelResolver(complete)({ command: 'after', text: 'tests, write docs', items }), null)
+    }
+  })
+
   test('asks with the rules and the queue, and validates the reply', async () => {
     let request
     const complete = async (r) => {

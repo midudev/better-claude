@@ -18,27 +18,8 @@ const MAX_DONE = 2
 export const HINT = '/after <task> · rm <n> · mv <n> <m> · undo · help'
 
 /**
- * @typedef {'new' | 'starting' | 'moved' | 'edited' | 'removed'} Change
- * @typedef {{
- *   key: string,
- *   kind: 'done' | 'stopped' | 'running' | 'item' | 'removed' | 'more',
- *   label: string,
- *   text: string,
- *   marker?: string,
- *   tag?: string,
- *   change?: Change
- * }} Row
- * @typedef {{
- *   tone: 'ok' | 'info' | 'error' | 'paused',
- *   icon: string,
- *   title: string,
- *   detail?: string,
- *   badge?: 'haiku' | 'local',
- *   rows: Row[],
- *   focus?: boolean,
- *   sections?: { heading?: string, lines: [string, string][] }[],
- *   hint?: string
- * }} Card
+ * @import { AfterRow as Row, AfterCard as Card } from '../../types'
+ * @import { Outcome } from '../commands/apply.js'
  */
 
 const MARKER = { new: '+', removed: '−', moved: '↕', edited: '✎' }
@@ -73,7 +54,7 @@ const text = (value) => shorten(value, TEXT_MAX)
 
 /**
  * The card for one /after or /before command.
- * @param {any} outcome what applyIntent / applyOps returned, with the saved state
+ * @param {Outcome} outcome what applyIntent / applyOps returned, with the saved state
  * @param {{ idle?: boolean }} [options] idle: Claude is not working, so the queue starts now
  * @returns {Card}
  */

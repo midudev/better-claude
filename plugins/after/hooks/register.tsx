@@ -12,27 +12,20 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, EventOf, Register, RenderElement } from 'claude-code'
 
 import { applyIntent, applyOps } from '../src/commands/apply.js'
+import type { Op, Outcome } from '../src/commands/apply.js'
 import { executeCommand } from '../src/commands/execute.js'
 import { parsePrompt } from '../src/commands/parse.js'
+import type { Command } from '../src/commands/parse.js'
 import { canStart, createState, giveBack, markIdle, normalizeState, takeNext } from '../src/core/queue.js'
 import { createModelResolver } from '../src/smart/resolve.js'
 import { buildCard } from '../src/ui/card.js'
-import type { Card, Row } from '../src/ui/card.js'
 import { plural, shorten } from '../src/ui/format.js'
 import { describeStatus, renderMessage } from '../src/ui/render.js'
-import type { AfterDraft, AfterNote, AfterQueue, AfterTask } from '../types'
+import type { AfterCard as Card, AfterDraft, AfterNote, AfterQueue, AfterRow as Row, AfterTask } from '../types'
 
 type Engine = EngineInterface
-type Command = 'after' | 'before'
 type RenderOf<C extends string> = Extract<EventOf['ui.render'], { component: C }>
 type Next<C extends string> = (e: RenderOf<C>) => Promise<RenderElement>
-type Outcome = Omit<ReturnType<typeof applyOps>, 'state'> & { state: AfterQueue }
-type Op =
-  | { type: 'add'; text: string; where: object }
-  | { type: 'remove'; ids: number[] }
-  | { type: 'move'; id: number; where: object }
-  | { type: 'edit'; id: number; text: string }
-  | { type: 'clear' }
 
 const PANE = 'after'
 const STORE_PREFIX = 'queue:'
@@ -73,8 +66,7 @@ let chain: Promise<unknown> = Promise.resolve()
 let carryOver = false
 // Plain-language commands waiting for the model. A turn that ends meanwhile waits for them,
 // so "/after remove the readme one" typed mid-turn lands before the queue moves on.
-let resolving = 0
-let kickPending = false
+let pending = { resolving: 0, kick: false }
 let settings = { smart: true, model: 'haiku', display: 'band' }
 // The cards drawn in the transcript, by reference; $.store keeps them for a resumed session
 const cards = new Map<string, Card | null>()
@@ -105,8 +97,9 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') carryOver = true
+  on('session.end', ($, e, next) => {
+    carryOver = e.reason === 'clear'
+    pending = { resolving: 0, kick: false }
     return next(e)
   })
 
@@ -116,8 +109,9 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    const session = pending
     const result = await next(e)
-    if (e.agentId === undefined) await finishTurn($, e.reason === 'answer')
+    if (e.agentId === undefined && session === pending) await finishTurn($, e.reason === 'answer')
     return result
   })
 
@@ -167,8 +161,10 @@ async function load ($: Engine): Promise<AfterQueue> {
   if (current?.sessionId === sessionId) return current
   if (current && carryOver) {
     carryOver = false
-    await $.store.delete(storeKey(current.sessionId))
-    return publish($, { ...current, sessionId })
+    const previous = storeKey(current.sessionId)
+    const moved = await publish($, { ...current, sessionId })
+    await $.store.delete(previous)
+    return moved
   }
   const held = await read($, QUEUE)
   if (held?.sessionId === sessionId) return (current = held)
@@ -177,9 +173,9 @@ async function load ($: Engine): Promise<AfterQueue> {
   const stored = await $.store.get(storeKey(sessionId))
   // A queue from a previous run of this session: Claude is not working on anything now
   const state = stored
-    ? markIdle(normalizeState(stored, { sessionId }), { now, status: 'stopped' })
+    ? markIdle({ ...normalizeState(stored), sessionId }, { now, status: 'stopped' })
     : createState({ sessionId, cwd: await $.session.cwd(), now })
-  return publish($, state as AfterQueue)
+  return publish($, state)
 }
 
 async function publish ($: Engine, state: AfterQueue): Promise<AfterQueue> {
@@ -190,10 +186,12 @@ async function publish ($: Engine, state: AfterQueue): Promise<AfterQueue> {
 }
 
 /** Applies `apply(state, now)` and saves the state it returns. */
-function commit<T extends { state: AfterQueue }> ($: Engine, apply: (state: AfterQueue, now: number) => T): Promise<T> {
+function commit<T extends { state: AfterQueue }> ($: Engine, apply: (state: AfterQueue, now: number) => T, session = pending): Promise<T> {
   return exclusive(async () => {
+    if (session !== pending) throw new Error('The session changed while waiting for the queue')
     const state = await load($)
     const now = await $.clock.now()
+    if (session !== pending) throw new Error('The session changed while loading the queue')
     const outcome = apply(state, now)
     if (outcome.state === state) return outcome
     return { ...outcome, state: await publish($, { ...outcome.state, updatedAt: now }) }
@@ -233,25 +231,27 @@ async function warnAboutShims ($: Engine) {
 // ── Running tasks ──────────────────────────────────────────────────────────────
 
 async function finishTurn ($: Engine, isAnswered: boolean) {
+  const session = pending
   // Esc, a refusal or an API error stop the queue until the next turn ends normally
   const { state, finished } = await commit($, (state, now) => ({
-    state: markIdle(state, { now, status: isAnswered ? 'done' : 'stopped' }) as AfterQueue,
+    state: markIdle(state, { now, status: isAnswered ? 'done' : 'stopped' }),
     finished: state.running
   }))
-  if (!isAnswered) return
+  if (!isAnswered || session !== pending) return
   if (finished && state.items.length === 0 && settings.display !== 'none') $.ui.toast('After · all queued tasks done')
-  if (canStart(state) || resolving > 0) startNext($)
+  if (canStart(state) || pending.resolving > 0) startNext($)
 }
 
 /** Hands the next task to Claude if it is idle and the queue may run. */
 function startNext ($: Engine) {
-  if (resolving > 0) {
-    kickPending = true
+  const session = pending
+  if (session.resolving > 0) {
+    session.kick = true
     return
   }
-  kickPending = false
+  session.kick = false
   void commit($, (state, now) => canStart(state) ? takeNext(state, now) : { state, item: null })
-    .then(({ item }: { item: AfterTask | null }) => item && submit($, item))
+    .then(({ item }) => item && session === pending ? submit($, item) : undefined)
     .catch(error => debug($, error))
 }
 
@@ -259,10 +259,13 @@ function startNext ($: Engine) {
 function debug ($: Engine, error: unknown) {
   try {
     $.ui.log(`After: ${error instanceof Error ? error.message : String(error)}`, { to: 'debug' })
-  } catch {}
+  } catch {
+    // The session may have closed before the background operation finished.
+  }
 }
 
 async function submit ($: Engine, item: AfterTask) {
+  const session = pending
   // The user typed it with /after, so Claude reads it as their message, bare
   let reason: string | undefined
   try {
@@ -270,42 +273,46 @@ async function submit ($: Engine, item: AfterTask) {
   } catch (error) {
     reason = error instanceof Error ? error.message : String(error)
   }
-  if (reason === undefined) return
-  await commit($, state => ({ state: giveBack(state, item.id) as AfterQueue }))
+  if (reason === undefined || session !== pending) return
+  await commit($, state => ({ state: giveBack(state, item.id) }))
   $.ui.log(`✗ After could not start “${shorten(item.text, 48)}”: ${reason}\n  The queue is paused · /after resume to try again`)
 }
 
 // ── Commands ───────────────────────────────────────────────────────────────────
 
 async function track<T> (work: () => Promise<T>): Promise<T> {
-  resolving++
+  const session = pending
+  session.resolving++
   try {
     return await work()
   } finally {
-    resolving--
+    session.resolving--
   }
 }
 
 function resolverFor ($: Engine) {
   if (!settings.smart) return null
-  return createModelResolver(async ({ system, prompt }: { system: string; prompt: string }) => {
+  return createModelResolver(async ({ system, prompt }) => {
     const reply = await $.model.complete({ model: settings.model, system, prompt, maxTokens: 1024, effort: 'low', timeoutMs: MODEL_TIMEOUT_MS })
     return reply.isAnswered ? reply.text : null
   })
 }
 
 async function slashCommand ($: Engine, command: Command, args: string) {
+  const session = pending
   let card: Card
   try {
     const outcome = await runCommand($, command, args)
+    if (session !== pending) return {}
     if (outcome.view === 'watch') {
-      if (outcome.kick || kickPending) startNext($)
+      if (outcome.kick || pending.kick) startNext($)
       // The pane is the answer: nothing to print
       return {}
     }
     card = buildCard(outcome, { idle: !outcome.state.busy })
-    if (outcome.kick || kickPending) startNext($)
+    if (outcome.kick || pending.kick) startNext($)
   } catch (error) {
+    if (session !== pending) return {}
     card = { tone: 'error', icon: '✗', title: `After could not handle that: ${error instanceof Error ? error.message : String(error)}`, rows: [] }
   }
   // The row the transcript keeps, and the model reads on its next request: only a
@@ -329,11 +336,13 @@ async function findCard ($: Engine, text: string): Promise<Card | null | undefin
 
 /** One /after or /before command, from the prompt or from the pane's input. */
 async function runCommand ($: Engine, command: Command, args: string): Promise<Outcome> {
+  const session = pending
   const queue = {
     read: () => exclusive(() => load($)),
-    commit: (apply: (state: AfterQueue, now: number) => Outcome) => commit($, apply)
+    commit: (apply: (state: AfterQueue, now: number) => Outcome) => commit($, apply, session)
   }
   const outcome: Outcome = await executeCommand({ queue, command, args, resolver: resolverFor($), track })
+  if (session !== pending) return outcome
   await remember($, outcome)
   if (outcome.view === 'watch') await openPane($)
   return outcome
@@ -509,7 +518,7 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
   const [queue, note, draft, selectedId] = await Promise.all([
     read($, QUEUE), read($, NOTE), read($, DRAFT), read($, SELECTED)
   ])
-  const state = queue ?? (createState({}) as AfterQueue)
+  const state = queue ?? createState()
   const status = describeStatus(state)
   const editing = draft.editId === null ? -1 : state.items.findIndex(item => item.id === draft.editId)
   const selected = state.items.find(item => item.id === selectedId) ?? state.items[0] ?? null
@@ -589,7 +598,7 @@ async function drawPane ($: Engine, e: RenderOf<'Pane'>) {
 
 /** The task the pane has picked, read when a key acts on it (the drawing may lag). */
 async function picked ($: Engine) {
-  const state = (await read($, QUEUE)) ?? (createState({}) as AfterQueue)
+  const state = (await read($, QUEUE)) ?? createState()
   const id = await read($, SELECTED)
   const index = Math.max(0, state.items.findIndex(item => item.id === id))
   return { items: state.items, index, item: state.items[index] ?? null }
@@ -629,14 +638,15 @@ async function focusPane ($: Engine, key: string) {
 
 /** Enter in the pane's input: save an edit, or run the text as an /after command. */
 async function submitDraft ($: Engine, value: string, editId: number | null) {
+  const session = pending
   const text = value.trim()
   await update($, DRAFT, () => EMPTY_DRAFT)
-  if (!text) return
+  if (!text || session !== pending) return
   if (editId !== null) {
     await runOps($, [{ type: 'edit', id: editId, text }])
     return focusPane($, `row-${editId}`)
   }
   const typed = parsePrompt(text)
-  const outcome = await runCommand($, (typed?.command ?? 'after') as Command, typed ? typed.args : text)
-  if (outcome.kick || kickPending) startNext($)
+  const outcome = await runCommand($, typed?.command ?? 'after', typed ? typed.args : text)
+  if (session === pending && (outcome.kick || pending.kick)) startNext($)
 }

@@ -40,6 +40,8 @@ describe('applyIntent', () => {
     const outcome = run(state, 'rm 3')
     assert.equal(outcome.state, state)
     assert.deepEqual(outcome.message, { kind: 'error', text: 'There is no #3 (the queue has 1 task)' })
+    assert.equal(run(state, 'rm 9007199254740992').message.kind, 'error')
+    assert.equal(run(state, 'rm ' + '9'.repeat(350)).state, state)
     assert.equal(run(state, 'rm 1-9999999999').message.text, `There is no #${state.items.length + 1} (the queue has ${state.items.length === 1 ? '1 task' : `${state.items.length} tasks`})`)
     assert.equal(run(seed([]), 'rm 1').message.text, 'The queue is empty')
   })

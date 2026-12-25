@@ -6,6 +6,16 @@ import { memoryQueue, seed, texts } from './helpers.js'
 const run = (queue, args, extra = {}) => executeCommand({ queue, command: 'after', args, ...extra })
 
 describe('executeCommand', () => {
+  test('a late model answer cannot edit a resumed session with the same task ids', async () => {
+    const queue = memoryQueue(seed(['tests']))
+    const resolver = async () => {
+      await queue.commit(() => ({ state: { ...seed(['unrelated']), sessionId: 's2' } }))
+      return { ops: [{ type: 'remove', ids: [1] }], note: '' }
+    }
+    await assert.rejects(run(queue, 'remove the tests one', { resolver }), /session changed/i)
+    assert.deepEqual(texts(queue.state), ['unrelated'])
+  })
+
   test('applies explicit commands without the model', async () => {
     const queue = memoryQueue(seed(['a', 'b', 'c']))
     let asked = 0

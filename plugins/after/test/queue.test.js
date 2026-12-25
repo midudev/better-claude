@@ -108,6 +108,20 @@ describe('queue', () => {
     assert.equal(q.normalizeState(null).version, q.STATE_VERSION)
   })
 
+  test('undo never queues finished or stopped tasks again, even after history rolls over', () => {
+    const base = seed(Array.from({ length: 14 }, (_, i) => `task ${i}`))
+    let state = q.withUndo(base, q.addItem(base, 'last').state)
+    for (let i = 0; i < 13; i++) state = q.markIdle(q.takeNext(state).state, { status: i % 2 ? 'stopped' : 'done' })
+    assert.deepEqual(texts(q.undo(state).state), ['task 13'])
+  })
+
+  test('undo on a restored queue ignores stale history for completed tasks and broken snapshots', () => {
+    const base = seed(['finished', 'pending'])
+    const stored = q.markIdle(q.takeNext(base).state)
+    const restored = q.normalizeState({ ...stored, undo: [{ items: null }, { items: base.items, paused: false }] })
+    assert.deepEqual(texts(q.undo(restored).state), ['pending'])
+  })
+
   test('operations never mutate their input', () => {
     const state = deepFreeze(seed(['a', 'b', 'c']))
     q.addItem(state, 'd')

@@ -41,6 +41,29 @@ export type AfterNote = {
 /** The pane's input: a new task or command, or a rewrite of one queued task. */
 export type AfterDraft = { text: string; editId: number | null }
 
+/** A command card saved with the transcript, with one row per task. */
+export type AfterRow = {
+  key: string
+  kind: 'done' | 'stopped' | 'running' | 'item' | 'removed' | 'more'
+  label: string
+  text: string
+  marker?: string
+  tag?: string
+  change?: 'new' | 'starting' | 'moved' | 'edited' | 'removed'
+}
+
+export type AfterCard = {
+  tone: 'ok' | 'info' | 'error' | 'paused'
+  icon: string
+  title: string
+  detail?: string
+  badge?: 'haiku' | 'local'
+  rows: AfterRow[]
+  focus?: boolean
+  sections?: { heading?: string; lines: [string, string][] }[]
+  hint?: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     after: {

@@ -56,8 +56,9 @@ function resolveRefs (state, refs) {
     else if (ref.last) positions.add(count)
     else {
       // One past the end is enough to say it is not there: "rm 1-999999999" counts no further
-      const end = Math.min(ref.to, Math.max(ref.from, count + 1))
-      for (let p = ref.from; p <= end; p++) positions.add(p)
+      positions.add(ref.from)
+      const end = Math.min(ref.to, count + 1)
+      for (let p = ref.from + 1; p <= end; p++) positions.add(p)
     }
   }
   return [...positions].map(position => idAt(state, position))
