@@ -4,6 +4,24 @@ import { describe, test } from 'node:test'
 import { readOnly } from '../src/bash.js'
 
 describe('readOnly', () => {
+  test('only complete redirects to /dev/null or a descriptor are harmless', () => {
+    for (const command of ['echo hi >/dev/null', 'echo hi 2>&1 | head', 'ls 2>/dev/null&& pwd']) {
+      assert.equal(readOnly(command), true, command)
+    }
+    for (const target of ['/dev/null.txt', '/dev/null_copy', '/dev/null/out', '&1file', '&12']) {
+      assert.equal(readOnly('echo hi >' + target), false, target)
+    }
+  })
+
+  test('only known read-only forms of git reflog skip the snapshot', () => {
+    for (const args of ['', 'show HEAD', 'list', 'exists refs/heads/main', '-n 5']) {
+      assert.equal(readOnly('git reflog ' + args), true, args)
+    }
+    for (const action of ['expire', 'delete', 'drop', 'write', "'expire'", '"delete"', '\\drop', "exp'i're", '$action', '${x:=expire}']) {
+      assert.equal(readOnly('ls && git -C repo reflog ' + action + ' --all'), false, action)
+    }
+  })
+
   test('commands that only look, alone or chained', () => {
     for (const command of ['ls', 'cat a.ts | grep x', 'cd src && ls', 'git log --oneline -5', 'git branch --show-current',
       'rg foo -g "*.ts"', 'git for-each-ref refs/heads', 'git -C ../other status', 'git stash list', 'env', 'git diff HEAD~1 && git status', 'git status 2>&1', 'rg foo src 2>/dev/null | head', 'fd -e ts --hidden', 'tree -L 2 src']) {
