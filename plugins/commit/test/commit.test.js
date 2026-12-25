@@ -53,3 +53,23 @@ test('staging one literal filename cannot pick up siblings or parse it as an opt
   git('--literal-pathspecs', 'add', '--', 'item[1].js', '-name.js')
   expect(git('diff', '--cached', '--name-only', '-z').split('\0').filter(Boolean)).toEqual(['-name.js', 'item[1].js'])
 })
+
+test('the prompt offers perf, ci and revert and specifies the revert header and body', () => {
+  const types = command.match(/\(types: ([^)]+)\)/)?.[1].split(', ')
+  for (const type of ['perf', 'ci', 'revert']) expect(types).toContain(type)
+  expect(command).toContain('`revert: <header of the reverted commit>`')
+  expect(command).toContain('`This reverts commit <hash>.`')
+})
+
+test('recent commits supply the full hash and subject without granting another Git command', async () => {
+  const { git } = await fixture()
+  const log = ['log', '--format=%H%x20%s', '-10']
+  const read = 'git ' + log.join(' ')
+  expect(command).toContain(`Bash(${read})`)
+  expect(command).toContain(`!\`${read} 2>/dev/null || true\``)
+  expect(command).not.toContain('Bash(git rev-parse')
+  const subject = 'perf(parser): reuse the token buffer'
+  git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '--allow-empty', '-qm', subject, '-m', 'Body')
+  const hash = git('rev-parse', 'HEAD').trim()
+  expect(git('-c', 'log.abbrevCommit=true', '-c', 'log.decorate=true', ...log).trim()).toBe(`${hash} ${subject}`)
+})
