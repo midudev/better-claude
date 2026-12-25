@@ -431,13 +431,27 @@ mine=$NARRATOR_TICKET-$$
 pid=
 leave () {
   if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; fi
-  rm -f "$dir/$mine"
+  rm -f "$dir/$mine" "$dir/.$mine"
   if [ "$(readlink "$dir/seat" 2>/dev/null)" = "$$" ]; then rm -f "$dir/seat"; fi
   exit 0
 }
 trap leave TERM INT HUP PIPE
 # A ticket's two parts: the time it was ready, and its process.
 parts () { IFS=-; set -- $1; IFS=' '; born=$1; owner=$2; }
+# Only one cleaner may check and remove a dead speaker's seat. Announce it with a hidden
+# ticket before looking for other cleaners. A killed cleaner leaves only its own ticket.
+reclaim () {
+  ln "$mine" ".$mine" 2>/dev/null || return
+  alone=yes
+  for other in .[0-9]*-*; do
+    [ -e "$other" ] && [ "$other" != ".$mine" ] || continue
+    parts "$other"
+    if kill -0 "$owner" 2>/dev/null; then alone=no; break; fi
+    rm -f "$other"
+  done
+  if [ "$alone" = yes ] && [ "$(readlink seat 2>/dev/null)" = "$holder" ]; then rm -f seat; fi
+  rm -f ".$mine"
+}
 start=$(date +%s)
 while :; do
   now=$(date +%s)
@@ -454,7 +468,7 @@ while :; do
   # First in line, it takes the seat: one speaks at a time, even when a ticket came in late.
   if [ "$ahead" -eq 0 ]; then
     holder=$(readlink seat 2>/dev/null)
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f seat; fi
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then reclaim; fi
     ln -s "$$" seat 2>/dev/null && break
   fi
   if [ "$ahead" -ge 3 ] || [ $((now - start)) -ge 120 ]; then

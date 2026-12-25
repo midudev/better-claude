@@ -37,12 +37,31 @@ export function cut (text: string, size: number) {
   return end > size / 2 ? head.slice(0, end + 1) : `${head.trimEnd()}…`
 }
 
+/** A closing fence uses the same character at least as many times as the opening one. */
+function withoutCodeBlocks (markdown: string) {
+  if (!markdown.includes('```') && !markdown.includes('~~~')) return markdown
+  let fence = ''
+  return markdown.split('\n').filter(line => {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+    if (!marker) return !fence
+    const run = marker[1]!
+    const rest = line.slice(marker[0].length)
+    if (!fence) {
+      // Backticks in the info string mean this is inline code, not a block opener.
+      if (run.startsWith('`') && rest.includes('`')) return true
+      fence = run
+    } else if (run.startsWith(fence) && !rest.trim()) fence = ''
+    return false
+  }).join('\n')
+}
+
 /**
  * Markdown as a synthesizer should read it: no code blocks, marks, links' addresses or bullets, a
  * path said by its file's name, and no hashes.
  */
 export function plain (markdown: string) {
-  return markdown
+  return withoutCodeBlocks(markdown)
+    // Keep skipping triple backticks inline and in quoted or indented blocks.
     .replace(/```[\s\S]*?(```|$)/g, ' ')
     // Code that is a path or a file is said by its name; any other, as it is.
     .replace(/`([^`]*)`/g, (code, inside: string) => (/^[^\s/\\]*([/\\][^\s/\\]*)+$|^[\w-]+\.[a-z][a-z0-9]{0,4}$/i.test(inside) ? fileName(inside) : inside))

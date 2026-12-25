@@ -389,10 +389,16 @@ async function speak ($: EngineInterface, narration: Narration, text: string, la
     const spoke = await play($, narration, command)
     if (spoke || !narration.isActive) return spoke
   }
+  if (!narration.isActive) return undefined
+  narration.isSpeaking = true
+  narration.waiting = 0
   try {
-    await $.audio.speak(text, voice ? { voice } : undefined)
+    await showSpeech($)
+    const options = { voice: voice || undefined, signal: narration.abort.signal }
+    await $.audio.speak(text, options)
     return { voice: voice || "Claude Code's own voice", isFallback: false }
   } catch (error) {
+    if (narration.abort.signal.aborted) return undefined
     $.ui.log(`narrator: ${message(error)}`, { to: 'debug' })
     if (hasWarned) return undefined
     hasWarned = true
@@ -401,6 +407,9 @@ async function speak ($: EngineInterface, narration: Narration, text: string, la
       ? 'Narrator: no voice to speak with. Install speech-dispatcher (spd-say) or espeak-ng.'
       : `Narrator: no voice to speak with (${message(error)}).`)
     return undefined
+  } finally {
+    narration.isSpeaking = false
+    await showSpeech($)
   }
 }
 

@@ -122,17 +122,25 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
       run.isEnded = true
     }
   })
-  on('audio.speak', ($, e) => {
+  let engineSignal: AbortSignal | undefined
+  on('audio.speak', async ($, e, next) => {
+    engineSignal = next.signal
     heard()
     if (!hasEngineVoice) throw new Error('no synthesizer')
     said.push({ text: e.text, voice: e.voice })
+    if (speaker === 'fails') {
+      await new Promise<void>((resolve, reject) => {
+        next.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+        void clock.sleep(1000).then(resolve)
+      })
+    }
     return { value: { via: 'system' as const } }
   })
   // Lets the work after a speech settle: a toast, a log.
   const settled = async () => {
     for (let i = 0; i < 20; i++) await clock.advance(0)
   }
-  return { clock, store: kept, spoken, said, prompts, systems, efforts, toasts, logs, commandHints, runs, nextSpeech, settled, setRecap: (text: string) => { currentRecap = text } }
+  return { clock, store: kept, spoken, said, prompts, systems, efforts, toasts, logs, commandHints, runs, nextSpeech, settled, get engineSignal () { return engineSignal }, setRecap: (text: string) => { currentRecap = text } }
 }
 
 /** An answer too long to be read as it is: the narrator has a model write what to say. */
@@ -867,13 +875,32 @@ test('a language the synthesizer has no voice for is read in English', async ($,
   expect(w.spoken[0]!.argv.slice(7)).toEqual(['narrator', 'espeak-ng', '-v', 'en', '-s', '228', '--', 'He añadido el narrador y los tests pasan.'])
 })
 
-test('where no speaker works, the engine speaks; where it cannot either, a toast says what to install', async ($, on) => {
+test('a click cuts off the engine voice without disabling narration or warning about a missing voice', async ($, on) => {
+  const w = world(on, { store: { enabled: true }, speaker: 'fails' })
+  await startSession($)
+  const ui = await footer($)
+  const speech = w.nextSpeech()
+  await turn($)
+  await speech
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏹︎ narrating')
+  await ui.press({ key: 'narrator' })
+  await w.settled()
+  expect(w.engineSignal?.aborted).toBe(true)
+  expect(w.store.enabled).toBe(true)
+  expect(w.toasts).toEqual([])
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
+})
+
+test('where no speaker works, the engine speaks and the switch resets when it finishes', async ($, on) => {
   const w = world(on, { store: { enabled: true }, speaker: 'fails' })
   await startSession($)
   const speech = w.nextSpeech()
   await turn($)
   await speech
   expect(w.said).toEqual([{ text: 'He añadido el narrador y los tests pasan.', voice: undefined }])
+  await w.clock.advance(1000)
+  await w.settled()
+  expect((await (await footer($)).find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
   expect(w.toasts).toEqual([])
 })
 
@@ -918,6 +945,13 @@ test('the language line is never read out, whatever shape the model gives it', (
   expect(parseNarration('en').text).toBe('')
   expect(plain('## Done\n- one\n- two [link](https://x.dev)\n```ts\ncode\n```\nend')).toBe('Done one two link end')
   expect(guessLanguage('ok')).toBe('')
+})
+
+test('tilde fences skip code until a matching fence or the end of the answer', () => {
+  expect(plain('Before\n~~~ts\nconst x = 1\n~~~\nAfter')).toBe('Before After')
+  expect(plain('Before\n~~~~\n```\n~~~\nstill code\n~~~~\nAfter')).toBe('Before After')
+  expect(plain('Before\n~~~ts\nconst x = 1')).toBe('Before')
+  expect(plain('```inline``` after\n> ```ts\n> code\n> ```\nend')).toBe('after end')
 })
 
 test('a path is said by its name and a hash is left out; a date, a version or and/or stay', () => {

@@ -27,6 +27,37 @@ describe('the line of narrations', { skip: process.platform === 'win32' && 'Wind
     assert.deepEqual(await readdir(folder), [])
   })
 
+  test('a dead speaker leaves its seat to the next narration', async t => {
+    const { folder, say } = await line(t)
+    await mkdir(folder, { mode: 0o700 })
+    await symlink('99999999', join(folder, 'seat'))
+    assert.equal((await say('next')).stdout, 'next\n')
+    assert.deepEqual(await readdir(folder), [])
+  })
+
+  test('a late cleanup cannot evict the speaker that just took an abandoned seat', async t => {
+    const { temp, folder } = await line(t)
+    await mkdir(folder, { mode: 0o700 })
+    await symlink('99999999', join(folder, 'seat'))
+    // Another window claims the seat just after our first read and releases it on our first wait.
+    const race = `
+readlink () {
+  command readlink "$1"
+  if [ "$1" = seat ] && [ "$(command readlink seat)" = 99999999 ]; then
+    rm seat && ln -s ${process.pid} seat
+  fi
+}
+sleep () {
+  if [ "$(command readlink seat)" = ${process.pid} ]; then echo waited; rm seat; else command sleep "$@"; fi
+}
+`
+    const { stdout } = await run('sh', ['-c', race + QUEUE, 'narrator-line', 'echo', 'next'], {
+      env: { ...process.env, TMPDIR: temp, NARRATOR_TICKET: String(Date.now()) }, timeout: 5000
+    })
+    assert.equal(stdout, '.\nwaited\nnext\n')
+    assert.deepEqual(await readdir(folder), [])
+  })
+
   test('a link by the folder\'s name is not followed: nothing in the folder it leads to is touched', async t => {
     const { temp, folder, say } = await line(t)
     const elsewhere = join(temp, 'elsewhere')
