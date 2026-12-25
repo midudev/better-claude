@@ -261,7 +261,16 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     await snapshot(run, repo, `${REF_ROOT}/s/1`, 'before ignoring')
     await writeFile(file('.gitignore'), 'secret.env\n.env\n')
     await writeFile(file('.env'), 'KEY=SECRET\n')
-    const after = await snapshot(run, repo, `${REF_ROOT}/s/2`, 'after ignoring')
+    // Hold write-tree open while the ignored paths are found. Both it and rm lock the index.
+    let writing = false
+    const slowWrite = async (argv, init) => {
+      if (argv[1] === 'rm') assert.equal(writing, false, 'git rm raced git write-tree')
+      if (argv[1] !== 'write-tree') return run(argv, init)
+      writing = true
+      await new Promise(resolve => setTimeout(resolve, 100))
+      try { return await run(argv, init) } finally { writing = false }
+    }
+    const after = await snapshot(slowWrite, repo, `${REF_ROOT}/s/2`, 'after ignoring')
     const listed = await sh('ls-tree', '--name-only', after.tree)
     assert.equal(listed.stdout.split('\n').includes('.env'), false)
     // A tracked file the .gitignore matches is still the repository's: it stays

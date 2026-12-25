@@ -117,35 +117,34 @@ export async function treeOf (run, repo) {
     seededFrom.set(index, head)
   }
   if (!isStaged) await add()
-  // Ignored files seldom have to leave the index: the tree is written meanwhile, and again if any did
-  const [hasLeft, tree] = await Promise.all([untrackIgnored(run, repo, head, init), git(run, ['write-tree'], init)])
-  return { tree: hasLeft ? await git(run, ['write-tree'], init) : tree, head }
+  // Look for ignored files in parallel, but wait for write-tree to release the index before rm.
+  const [leave, tree] = await Promise.all([ignoredPaths(run, head, init), git(run, ['write-tree'], init)])
+  if (leave.length === 0) return { tree, head }
+  await git(run, ['rm', '-q', '--cached', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...init, stdin: leave.map(path => `:(literal)${path}`).join('\0') })
+  return { tree: await git(run, ['write-tree'], init), head }
 }
 
 /**
  * A file the index holds stays in it after the .gitignore starts matching it: a .env saved
  * once, then ignored, would carry every secret written to it into the snapshots. Such files
- * leave the index, unless HEAD tracks them (then they are the repository's to keep). Gives
- * whether any left.
+ * leave the index, unless HEAD tracks them (then they are the repository's to keep).
  */
-async function untrackIgnored (run, repo, head, init) {
+async function ignoredPaths (run, head, init) {
   const ignored = (await git(run, ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], init)).split('\0').filter(Boolean)
-  if (ignored.length === 0) return false
+  if (ignored.length === 0) return []
   let leave = ignored
   if (head !== null) {
     // `missing` for each path HEAD does not have, in one process. It reads a path a line, so one
     // with a newline in its name is asked apart
     const plain = ignored.filter(path => !path.includes('\n'))
-    const found = plain.length === 0 ? '' : await git(run, ['cat-file', '--batch-check'], { cwd: repo.top, stdin: plain.map(path => `${head}:${path}\n`).join('') })
+    const found = plain.length === 0 ? '' : await git(run, ['cat-file', '--batch-check'], { cwd: init.cwd, stdin: plain.map(path => `${head}:${path}\n`).join('') })
     const lines = found.split('\n')
     leave = plain.filter((_, i) => lines[i]?.endsWith(' missing'))
     for (const path of ignored) {
-      if (path.includes('\n') && (await run(['git', 'cat-file', '-e', `${head}:${path}`], { cwd: repo.top })).exitCode !== 0) leave.push(path)
+      if (path.includes('\n') && (await run(['git', 'cat-file', '-e', `${head}:${path}`], { cwd: init.cwd })).exitCode !== 0) leave.push(path)
     }
   }
-  if (leave.length === 0) return false
-  await git(run, ['rm', '-q', '--cached', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...init, stdin: leave.map(path => `:(literal)${path}`).join('\0') })
-  return true
+  return leave
 }
 
 async function headOf (run, repo) {
