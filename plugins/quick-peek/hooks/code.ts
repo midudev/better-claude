@@ -101,11 +101,12 @@ const BY_NAME: Record<string, Language> = {
 /** The language of the file at `path`, by its name or extension; none for what is no code nor text (an SVG is a picture). */
 export function languageOf (path: string): Language | undefined {
   const name = nameOf(path).toLowerCase()
-  if (BY_NAME[name]) return BY_NAME[name]
+  if (Object.hasOwn(BY_NAME, name)) return BY_NAME[name]
   if (name.startsWith('.env')) return BY_EXTENSION.env
   if (name.startsWith('dockerfile.') || name.endsWith('.dockerfile')) return BY_NAME.dockerfile
   const dot = name.lastIndexOf('.')
-  return dot > 0 ? BY_EXTENSION[name.slice(dot + 1)] : undefined
+  const extension = name.slice(dot + 1)
+  return dot > 0 && Object.hasOwn(BY_EXTENSION, extension) ? BY_EXTENSION[extension] : undefined
 }
 
 /** `source` cut into lines of tokens, in `grammar`'s kinds; the plain text between them a token too. */

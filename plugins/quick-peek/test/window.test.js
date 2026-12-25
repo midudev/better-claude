@@ -7,7 +7,7 @@ import { dlopen } from 'bun:ffi'
 import { afterAll, beforeAll, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, toNamespacedPath } from 'node:path'
 
@@ -25,7 +25,7 @@ const DRY = /^dry (\d+)x(\d+) (\d+) rows$/m
 function run (env, { isDirect = false } = {}) {
   const argv = isDirect ? [assembly] : [POWERSHELL, '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(WINDOWS, 'utf16le').toString('base64')]
   const started = performance.now()
-  const result = spawnSync(argv[0], argv.slice(1), { env: { ...process.env, QUICK_PEEK_ASSEMBLY: assembly, QUICK_PEEK_TYPES: WINDOWS_TYPES, QUICK_PEEK_DRY: '1', ...env }, encoding: 'utf8', timeout: 120_000 })
+  const result = spawnSync(argv[0], argv.slice(1), { env: { ...process.env, QUICK_PEEK_ASSEMBLY: '', QUICK_PEEK_TYPES: WINDOWS_TYPES, QUICK_PEEK_DRY: '1', ...env }, encoding: 'utf8', timeout: 120_000 })
   return { said: result.stdout, status: result.status, ms: Math.round(performance.now() - started) }
 }
 
@@ -57,7 +57,7 @@ describe.skipIf(process.platform !== 'win32')('the Windows window', () => {
     // The exe that the tests starting it on their own need, whichever of them runs.
     const file = join(folder, 'compile.bin')
     writeFileSync(file, 'x')
-    const { said, status } = run({ QUICK_PEEK_FILE: file })
+    const { said, status } = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_ASSEMBLY: assembly })
     assert.equal(status, 0, `the window did not compile: ${said}`)
   })
 
@@ -74,13 +74,26 @@ describe.skipIf(process.platform !== 'win32')('the Windows window', () => {
     assert.equal(status, 0, said)
     assert.match(said, DRY)
     assert.equal(said.match(DRY)[3], '4')
-    // Compiled once: the next run loads it.
-    console.log(`next run, compiled: ${run({ QUICK_PEEK_FILE: file, QUICK_PEEK_ASSEMBLY: fresh }).ms} ms`)
+    const sha256 = new Bun.CryptoHasher('sha256').update(readFileSync(fresh)).digest('base64')
+    assert.ok(said.includes(`built ${sha256}`))
     // The exe on its own, as later hovers start it: the same window.
     const direct = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_HINT: 'click: show in Explorer' }, { isDirect: true })
     console.log(`the exe on its own: ${direct.ms} ms`)
     assert.equal(direct.status, 0, direct.said)
     assert.equal(direct.said.match(DRY)?.[0], said.match(DRY)[0])
+  })
+
+  test('an unverified file in the cache is rebuilt and never loaded', () => {
+    const dir = join(folder, 'invalid')
+    mkdirSync(dir)
+    const cache = join(dir, WINDOWS_BUILD)
+    writeFileSync(cache, 'incomplete')
+    const { said, status } = run({ QUICK_PEEK_FILE: join(folder, 'compile.bin'), QUICK_PEEK_ASSEMBLY: cache })
+    assert.equal(status, 0, said)
+    assert.match(said, DRY)
+    const bytes = readFileSync(cache)
+    assert.equal(bytes.subarray(0, 2).toString(), 'MZ')
+    assert.ok(said.includes(`built ${new Bun.CryptoHasher('sha256').update(bytes).digest('base64')}`))
   })
 
   test('the exe on its own says a path that is not there', () => {

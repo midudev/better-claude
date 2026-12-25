@@ -56,9 +56,13 @@ const CODE_CHARS = 32_000
 const CARD_LINES = 8
 const CARD_COLUMNS = 100
 
-const stats = new Map<string, { stat: FsStat | null; at: number }>()
-const plans = new Map<string, { plan: Plan | null; at: number }>()
-const excerpts = new Map<string, Excerpt | null>()
+// Replace the maps on /clear and /resume so unfinished reads only populate the old cache.
+const freshCache = () => ({
+  stats: new Map<string, { stat: FsStat | null; at: number }>(),
+  plans: new Map<string, { plan: Plan | null; at: number }>(),
+  excerpts: new Map<string, Excerpt | null>()
+})
+let cache = freshCache()
 let platform: Promise<Platform> | undefined
 let wsl: Promise<boolean> | undefined
 let windowsRoot: Promise<string> | undefined
@@ -84,9 +88,15 @@ function platformOf ($: Engine) {
   return platform
 }
 
+// Program paths must never be relative to the project or refer to a network share.
+const LOCAL_DRIVE = /^[a-z]:[\\/]/i
+
 /** The Windows folder the session names (SystemRoot), else C:\Windows: where its programs are. */
 function windowsRootOf ($: Engine) {
-  windowsRoot ??= (async () => ((await $.env.get('SystemRoot')) || 'C:\\Windows').replace(/[\\/]+$/, ''))()
+  windowsRoot ??= (async () => {
+    const root = await $.env.get('SystemRoot')
+    return root && LOCAL_DRIVE.test(root) ? root.replace(/[\\/]+$/, '') : 'C:\\Windows'
+  })()
   return windowsRoot
 }
 
@@ -101,6 +111,7 @@ function wslOf ($: Engine) {
 
 /** What is at `path`, looked at again once its answer is old; null where nothing is. */
 async function statOf ($: Engine, path: string) {
+  const { stats } = cache
   const now = Date.now()
   const known = stats.get(path)
   if (known && now - known.at < (known.stat ? FOUND_MS : MISSING_MS)) return known.stat
@@ -116,6 +127,7 @@ type Reads = Map<string, Promise<ReturnType<typeof indexText>>>
  * `reads` read each file once: the cards of a reply, a window's tries at fewer rows.
  */
 async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, reads: Reads, rows?: number) {
+  const { excerpts } = cache
   const language = languageOf(path)
   if (!language || stat.kind !== 'file' || stat.size > CODE_BYTES) return null
   const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${rows ?? 'card'}`
@@ -174,6 +186,7 @@ function link (run: Run, found: { start: number; end: number; link: number }[]):
 async function planOf ($: Engine, text: string): Promise<Plan | null> {
   // Even a bare filename needs an extension. Skip Markdown parsing and host calls for prose.
   if (!/[\\/]|\.[a-z]/i.test(text)) return null
+  const { plans } = cache
   // A relative path leads from the folder the shell is in, or else from the project's: Claude
   // names paths from the project even after a `cd` took the shell into one of its folders.
   const [cwd, project] = await Promise.all([$.session.cwd(), $.session.root().catch(() => undefined)])
@@ -213,6 +226,7 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
 
   const paths = [...new Set(pending.flatMap(entry => entry.found.flatMap(found => found.paths)))]
   const found = new Map((await Promise.all(paths.map(async path => [path, await statOf($, path)] as const))).filter(([, stat]) => stat !== null) as [string, FsStat][])
+  if (plans !== cache.plans) return null
   const targets: Target[] = []
   const finish = (runs: Pending[]) =>
     runs.flatMap(({ run, found: named }) => {
@@ -250,6 +264,7 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
       if (code) target.code = code
     }))
   }
+  if (plans !== cache.plans) return null
   const plan = targets.length > 0 ? { parts, targets } : null
   if (plans.size >= PLANS) plans.delete(plans.keys().next().value!)
   plans.set(key, { plan, at: Date.now() })
@@ -433,16 +448,20 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
   const stat = await statOf($, path)
   const code = stat && (await codeOf($, path, stat, line))
   if (!opening.isOpen) return
-  if (code) env.QUICK_PEEK_CODE = code
+  env.QUICK_PEEK_CODE = code || ''
+  env.QUICK_PEEK_DRY = ''
   let argv = ['osascript', '-l', 'JavaScript', '-e', MACOS]
   let isDirect = false
   if (system === 'windows') {
     // The window, compiled once into an exe by PowerShell, starts on its own: in a third of
     // PowerShell's time and memory. PowerShell runs it for a PDF, whose first page it renders, and
     // where the exe does not start; it is told the C#, too long for a command line, in the environment.
-    const exe = await assemblyOf($)
-    if (exe) env.QUICK_PEEK_ASSEMBLY = exe
-    isDirect = exe !== undefined && !(!code && /\.pdf$/i.test(path)) && (await $.fs.exists(exe).catch(() => false))
+    const exe = !code && /\.pdf$/i.test(path) ? undefined : await assemblyOf($)
+    const cached = exe ? await checkBuild($, exe).catch(() => 'memory') : 'memory'
+    // PowerShell only ever receives an output path. PDFs and a refused cache use memory.
+    env.QUICK_PEEK_ASSEMBLY = exe && cached !== 'memory' ? exe : ''
+    env.QUICK_PEEK_PDF_MS = ''
+    isDirect = cached === 'verified'
     argv = exe && isDirect ? [exe] : await powershellOf($, WINDOWS)
     if (!isDirect) env.QUICK_PEEK_TYPES = WINDOWS_TYPES
   }
@@ -453,7 +472,7 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
     // An exe that did not start (AppLocker may refuse one in a user's folder; an antivirus may hold
     // one it scans): PowerShell shows this window. Nothing is kept: the next hover tries the exe.
     $.ui.log(`quick-peek: the window's exe did not start (${reasonOf(said)}); PowerShell runs it`, { to: 'debug' })
-    ;({ isShown, said } = await show($, opening, await powershellOf($, WINDOWS), { ...env, QUICK_PEEK_TYPES: WINDOWS_TYPES }))
+    ;({ isShown, said } = await show($, opening, await powershellOf($, WINDOWS), { ...env, QUICK_PEEK_TYPES: WINDOWS_TYPES, QUICK_PEEK_ASSEMBLY: '' }))
   }
   if (window === opening) window = undefined
   if (isShown) failures = 0
@@ -470,17 +489,25 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
   }
   $.ui.log(`quick-peek: no window (${reasonOf(said)}); the terminal shows the cards`, { to: 'debug' })
   windowing = undefined
-  plans.clear()
+  cache.plans.clear()
 }
 
 /** Runs the window's program till it ends or `opening` closes: whether it showed a window, and what it said. */
 async function show ($: Engine, opening: { isOpen: boolean }, argv: string[], env: Record<string, string>) {
   let isShown = false
   let said = ''
+  let building = Boolean(env.QUICK_PEEK_TYPES && env.QUICK_PEEK_ASSEMBLY)
   try {
-    for await (const { text } of $.process.spawn({ argv, env })) {
-      if (said.length < 2000) said += text
-      if (/^shown$/m.test(text)) isShown = true
+    for await (const { stream, text } of $.process.spawn({ argv, env })) {
+      if (said.length < 2000) said += text.slice(0, 2000 - said.length)
+      if (building && stream === 'stdout') {
+        const sha256 = /^built ([A-Za-z0-9+/]{43}=)\r?\n/.exec(said)?.[1]
+        if (sha256) {
+          building = false
+          await $.store.set('windowBuild', { name: WINDOWS_BUILD, sha256 }).catch(() => undefined)
+        }
+      }
+      if (!isShown && /^shown$/m.test(said)) isShown = true
       if (!opening.isOpen) break
     }
   } catch (error) {
@@ -499,9 +526,22 @@ const reasonOf = (said: string) => said.replaceAll('\u0000', '').replace(/\.\r?\
 function assemblyOf ($: Engine) {
   assembly ??= (async () => {
     const local = await $.env.get('LOCALAPPDATA')
-    return local ? `${local.replace(/[\\/]+$/, '')}\\quick-peek\\${WINDOWS_BUILD}` : undefined
+    return local && LOCAL_DRIVE.test(local) ? `${local.replace(/[\\/]+$/, '')}\\quick-peek\\${WINDOWS_BUILD}` : undefined
   })()
   return assembly
+}
+
+// The name identifies the source, not the contents of the exe. Match the bytes
+// against what our compiler reported, even on a second hover in the same session.
+async function checkBuild ($: Engine, exe: string) {
+  if (!await $.fs.exists(exe)) return 'compile'
+  const stat = await $.fs.stat(exe)
+  if (stat.kind !== 'file' || stat.isLink) return 'memory'
+  const saved = await $.store.get('windowBuild') as { name?: string; sha256?: string } | undefined
+  if (saved?.name !== WINDOWS_BUILD || !saved.sha256 || stat.size > 4 * 1024 * 1024) return 'compile'
+  const { base64 } = await $.fs.read(exe, { as: 'bytes' })
+  const digest = await crypto.subtle.digest('SHA-256', Uint8Array.fromBase64(base64))
+  return new Uint8Array(digest).toBase64() === saved.sha256 ? 'verified' : 'compile'
 }
 
 function closeWindow () {
@@ -553,13 +593,12 @@ export const register: Register = (on, options) => {
     const hasWindow = options.window !== false && e.isInteractive && sshConnection === undefined && sshTty === undefined
     windowing = hasWindow && (system === 'macos' || system === 'windows') ? system : undefined
     failures = 0
-    plans.clear()
-    stats.clear()
-    excerpts.clear()
+    cache = freshCache()
     return result
   })
 
   on('session.end', ($, e, next) => {
+    cache = freshCache()
     hovered = undefined
     closeWindow()
     return next(e)

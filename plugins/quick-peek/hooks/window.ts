@@ -685,7 +685,8 @@ public static class QuickPeekMain {
 /**
  * Windows: PowerShell, which compiles the window (`WINDOWS_TYPES`, told in QUICK_PEEK_TYPES: too
  * long for a command line) once into an exe (QUICK_PEEK_ASSEMBLY, named by the source's hash in a
- * folder of the user's own), then runs it. Later hovers start that exe on their own; PowerShell
+ * folder of the user's own) and reports the digest of the bytes it compiled. Later hovers can
+ * start that exe on their own after checking the digest. PowerShell
  * still runs it for a PDF, whose first page it renders with Windows.Data.Pdf, as the shell may
  * have no thumbnail for it, and where the exe may not start. Told no QUICK_PEEK_ASSEMBLY, it keeps
  * no exe: it compiles the window in memory.
@@ -704,29 +705,36 @@ try {
   $env:QUICK_PEEK_TYPES = $null
   $env:QUICK_PEEK_CODE = $null
   $assembly = $env:QUICK_PEEK_ASSEMBLY
+  if ($assembly) {
+    try {
+      $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($assembly))
+      if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { $assembly = $null }
+    } catch { $assembly = $null }
+  }
   if (-not $assembly) {
     # No folder of the user's own to keep it in: compiled in memory, for this window only.
     Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Web.Extensions -TypeDefinition $types
   } else {
-    if (-not (Test-Path -LiteralPath $assembly)) {
-      $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $assembly)
-      # Compiled aside, then moved in: another preview compiling it at the same time finds it whole.
-      $building = $assembly -replace '\.exe$', "-$PID.exe"
+    # The cache is output only. Load the bytes of this compilation, even if a different
+    # preview publishes its own build at the same time or the cache cannot be replaced.
+    $building = [IO.Path]::Combine($folder.FullName, ([Guid]::NewGuid().ToString('N') + '.exe'))
+    try {
+      Add-Type -OutputAssembly $building -OutputType WindowsApplication -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Web.Extensions -TypeDefinition $types
+      $bytes = [IO.File]::ReadAllBytes($building)
+      $null = [Reflection.Assembly]::Load($bytes)
       try {
-        Add-Type -OutputAssembly $building -OutputType WindowsApplication -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Web.Extensions -TypeDefinition $types
-        Move-Item -LiteralPath $building -Destination $assembly
-        # The exes of older sources go: not one another preview is compiling (its name ends in its
-        # PID), nor one still running, which the next new source finds.
-        Get-ChildItem -LiteralPath (Split-Path -Parent $assembly) -Filter 'quick-peek-window-*.exe' |
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [Convert]::ToBase64String($sha.ComputeHash($bytes)) } finally { $sha.Dispose() }
+        Move-Item -LiteralPath $building -Destination $assembly -Force
+        [Console]::Out.WriteLine('built ' + $digest)
+        # Leave other builds in progress alone.
+        Get-ChildItem -LiteralPath $folder.FullName -Filter 'quick-peek-window-*.exe' |
           Where-Object { $_.Name -match '^quick-peek-window-[0-9a-f]{8}\.exe$' -and $_.Name -ne (Split-Path -Leaf $assembly) } |
           Remove-Item -ErrorAction SilentlyContinue
-      } catch {
-        if (-not (Test-Path -LiteralPath $assembly)) { throw }
-      } finally {
-        Remove-Item -LiteralPath $building -ErrorAction SilentlyContinue
-      }
+      } catch { } # A cache miss costs another compile, not the window.
+    } finally {
+      Remove-Item -LiteralPath $building -ErrorAction SilentlyContinue
     }
-    $null = [Reflection.Assembly]::LoadFrom($assembly)
   }
   $env:QUICK_PEEK_CODE = $code
   # A path it cannot take (too long, a character Windows refuses) is this path's, as one not there.

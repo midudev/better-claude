@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { excerptOf, indexText, languageOf, tokenize } from './code'
-import { blocks, inline, items, wrap } from './markdown'
+import { blocks, inline, items, markerOf, widthOf, wrap } from './markdown'
 import { lineOf, nameOf, pathOfSpan, pathsIn, resolve } from './paths'
 import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, buildName, encodedCommand, explorer, powershell } from './window'
 
@@ -27,20 +27,24 @@ const SCREEN = { columns: 60, rows: 40, isFullscreen: true }
  * Everything beneath the mod: the session, the files that are there, the programs it runs, the
  * window's program, and what the engine draws.
  */
-function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', program = 'shows', isCompiled = false, existsMs = 0, refused = [] }: { system?: string; env?: Record<string, string>; cwd?: string; program?: 'shows' | 'fails' | 'crashes once' | 'exe blocked' | 'skips once' | 'osascript fails'; isCompiled?: boolean; existsMs?: number; refused?: string[] } = {}) {
+function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', program = 'shows', isCompiled = false, existsMs = 0, refused = [] }: { system?: string; env?: Record<string, string>; cwd?: string; program?: 'shows' | 'fails' | 'crashes once' | 'exe blocked' | 'skips once' | 'split' | 'osascript fails'; isCompiled?: boolean; existsMs?: number; refused?: string[] } = {}) {
   const clock = mock.clock(on, { now: 0 })
   mock.env(on, { HOME: '/Users/ana', ...env })
   const there: Record<string, 'file' | 'dir'> = { [VIDEO]: 'file', [FOLDER]: 'dir', [README]: 'file', [SOURCE]: 'file', [HIDDEN]: 'file', [PDF]: 'file', [NUMBERS]: 'file' }
-  // On Windows, whether the window was compiled already: its exe in the user's folder.
-  // Looking for it takes `existsMs`: a slow disk.
-  on('fs.exists', async ($, e) => {
-    if (existsMs) await clock.sleep(existsMs)
-    return { value: isCompiled && e.path.endsWith('.exe') }
+  // The compiler saves the three bytes "abc". The store holds their SHA-256 separately.
+  const helper = { base64: isCompiled ? 'YWJj' : '', isLink: false }
+  const store: Record<string, unknown> = isCompiled ? { windowBuild: { name: WINDOWS_BUILD, sha256: BUILD_HASH } } : {}
+  on('store.get', ($, e) => ({ value: store[e.key] }))
+  on('store.set', ($, e) => {
+    store[e.key] = e.value
+    return { value: undefined }
   })
+  on('fs.exists', ($, e) => ({ value: Boolean(helper.base64) && e.path.endsWith('.exe') }))
   const runs: string[][] = []
   // The variables each run was given, in the order of `runs`.
   const runEnvs: Record<string, string>[] = []
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.cwd', () => ({ value: cwd }))
   on('session.root', () => ({ value: '/project/app' }))
   on('process.run', ($, e) => {
@@ -51,7 +55,11 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
     const exitCode = refused.some(name => e.argv[0]!.endsWith(name)) ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('fs.stat', ($, e) => {
+  on('fs.stat', async ($, e) => {
+    if (e.path.endsWith(WINDOWS_BUILD) && helper.base64) {
+      if (existsMs) await clock.sleep(existsMs)
+      return { value: { kind: 'file', isLink: helper.isLink, size: 3, mtimeMs: 0 } }
+    }
     const path = posix(e.path)
     const kind = there[path]
     if (!kind) return { deny: `ENOENT: ${e.path}` }
@@ -59,6 +67,7 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
   })
   const reads: string[] = []
   on('fs.read', ($, e) => {
+    if (e.path.endsWith(WINDOWS_BUILD) && helper.base64) return { value: { base64: helper.base64 } }
     const path = posix(e.path)
     reads.push(path)
     return path === SOURCE ? { value: CODE } : path === NUMBERS ? { value: NUMBERS_TEXT } : { deny: `ENOENT: ${e.path}` }
@@ -94,6 +103,16 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
         yield { stream: 'stderr' as const, text: [...'Cannot load System.Management.Automation'].join('\u0000') }
         return { value: { code: 1, signal: null } }
       }
+      if (opened.env.QUICK_PEEK_TYPES && opened.env.QUICK_PEEK_ASSEMBLY) {
+        helper.base64 = 'YWJj'
+        yield { stream: 'stdout' as const, text: 'bui' }
+        yield { stream: 'stdout' as const, text: `lt ${BUILD_HASH}\r\n` }
+      }
+      if (program === 'split') {
+        yield { stream: 'stdout' as const, text: 'sho' }
+        yield { stream: 'stdout' as const, text: 'wn\r\n' }
+        return { value: { code: 0, signal: null } }
+      }
       yield { stream: 'stdout' as const, text: 'shown\n' }
       for (;;) {
         await clock.sleep(100)
@@ -114,7 +133,7 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
   })
   // A program run, with what it was told in its environment.
   const ran = (argv: string[]) => runEnvs[runs.findIndex(run => run.length === argv.length && run.every((arg, i) => arg === argv[i]))]
-  return { clock, runs, runEnvs, ran, windows, reads, logs }
+  return { clock, runs, runEnvs, ran, windows, reads, logs, there, helper, store }
 }
 
 const startSession = ($: Engine) => $.session.start({ cwd: '/project/app', surface: 'terminal', isInteractive: true })
@@ -299,7 +318,7 @@ test('the pointer on a path opens its preview by the pointer; off it, the previe
   expect(w.windows).toHaveLength(1)
   expect(w.windows[0]!.env).toMatchObject({ QUICK_PEEK_FILE: VIDEO })
   // A video is no code: no lines, its thumbnail shows.
-  expect(w.windows[0]!.env.QUICK_PEEK_CODE).toBeUndefined()
+  expect(w.windows[0]!.env.QUICK_PEEK_CODE).toBe('')
   expect(w.windows[0]!.isEnded).toBe(false)
   await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
   await w.clock.advance(300)
@@ -472,6 +491,18 @@ test('under WSL a click asks Windows\' shell through powershell.exe, the path in
   expect(w.runEnvs[at]).toEqual({ QUICK_PEEK_PATH: windows, QUICK_PEEK_OPEN: '0', WSLENV: 'WT_SESSION:QUICK_PEEK_PATH:QUICK_PEEK_OPEN' })
 })
 
+test('a resumed conversation does not display a cached excerpt for a removed file', cards, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const first = await reply($, 'See src/app.ts.')
+  expect(await first.find({ key: 'path:0:0' })).toBeDefined()
+  await first.unmount()
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  delete w.there[SOURCE]
+  const other = await reply($, 'See src/app.ts.')
+  expect(await other.find({ key: 'path:0:0' })).toBeUndefined()
+})
+
 test('two links to the same excerpt share a single file read', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
@@ -519,6 +550,41 @@ const EXE = `C:\\Users\\ana\\AppData\\Local\\quick-peek\\${WINDOWS_BUILD}`
 const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 // The longest command line Windows starts, and the longest variable it holds, in characters.
 const WINDOWS_LIMIT = 32_767
+const BUILD_HASH = 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='
+
+test('only registered names and extensions select a code grammar', () => {
+  for (const name of ['constructor', 'file.constructor', 'file.__proto__', '__proto__']) {
+    expect(languageOf(name)).toBeUndefined()
+  }
+})
+
+test('nested list markers and combining marks stay within the line width', () => {
+  const item = { ordered: true, number: 19, text: '', gap: 0, children: [] }
+  expect(markerOf(item, 2)).toBe('xix.')
+  expect(markerOf({ ...item, number: 999_999_999 }, 2).length).toBe(10)
+  expect(widthOf('e\u0301\u200d\ufe0f')).toBe(1)
+})
+
+test('a split window acknowledgement does not open a second preview', async ($, on) => {
+  const w = world(on, { ...WINDOWS_HOST, isCompiled: true, program: 'split' })
+  await startSession($)
+  const ui = await reply($, `Listo: ${VIDEO}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(300)
+  expect(w.windows.map(opened => opened.argv[0])).toEqual([EXE])
+  expect(w.logs).toEqual([])
+})
+
+test('relative Windows folders never select a program from the project', async ($, on) => {
+  const env = { ...WINDOWS_HOST.env, SystemRoot: 'windows', LOCALAPPDATA: 'local', QUICK_PEEK_ASSEMBLY: 'other.exe' }
+  const w = world(on, { ...WINDOWS_HOST, env, isCompiled: true })
+  await startSession($)
+  const ui = await reply($, `Listo: ${VIDEO}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(300)
+  expect(w.windows.map(opened => opened.argv[0])).toEqual([POWERSHELL])
+  expect(w.windows[0]!.env.QUICK_PEEK_ASSEMBLY).toBe('')
+})
 
 test('on Windows the first hover has PowerShell compile the window into an exe, the C# told in the environment', async ($, on) => {
   const w = world(on, WINDOWS_HOST)
@@ -535,6 +601,29 @@ test('on Windows the first hover has PowerShell compile the window into an exe, 
   expect(w.windows[0]!.isEnded).toBe(true)
 })
 
+test('Windows only launches the bytes reported by the compiler and checks again on each hover', async ($, on) => {
+  const w = world(on, { ...WINDOWS_HOST, isCompiled: true, program: 'split' })
+  delete w.store.windowBuild
+  await startSession($)
+  const ui = await reply($, `Listo: ${VIDEO}`)
+  async function hover () {
+    await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+    await w.clock.advance(300)
+    await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+    await w.clock.advance(300)
+    return w.windows.at(-1)?.argv[0]
+  }
+  expect(await hover()).toBe(POWERSHELL)
+  expect(w.store.windowBuild).toEqual({ name: WINDOWS_BUILD, sha256: BUILD_HASH })
+  expect(await hover()).toBe(EXE)
+  w.helper.base64 = 'YWJk'
+  expect(await hover()).toBe(POWERSHELL)
+  expect(await hover()).toBe(EXE)
+  w.helper.isLink = true
+  expect(await hover()).toBe(POWERSHELL)
+  expect(w.windows.at(-1)?.env.QUICK_PEEK_ASSEMBLY).toBe('')
+})
+
 test('on Windows, once compiled, a hover starts the exe itself, no PowerShell; a PDF\'s page still has PowerShell render it', async ($, on) => {
   const w = world(on, { ...WINDOWS_HOST, isCompiled: true })
   await startSession($)
@@ -549,7 +638,7 @@ test('on Windows, once compiled, a hover starts the exe itself, no PowerShell; a
   await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:1:0' })
   await w.clock.advance(300)
   expect(w.windows[1]!.argv).toEqual(powershell(WINDOWS))
-  expect(w.windows[1]!.env).toMatchObject({ QUICK_PEEK_FILE: PDF, QUICK_PEEK_ASSEMBLY: EXE, QUICK_PEEK_TYPES: WINDOWS_TYPES })
+  expect(w.windows[1]!.env).toMatchObject({ QUICK_PEEK_FILE: PDF, QUICK_PEEK_ASSEMBLY: '', QUICK_PEEK_TYPES: WINDOWS_TYPES })
 })
 
 test('on Windows an exe that does not start (AppLocker) has PowerShell show that window; the next hover tries the exe again', async ($, on) => {
@@ -559,6 +648,7 @@ test('on Windows an exe that does not start (AppLocker) has PowerShell show that
   await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
   await w.clock.advance(300)
   expect(w.windows.map(opened => opened.argv[0])).toEqual([EXE, POWERSHELL])
+  expect(w.windows[1]!.env.QUICK_PEEK_ASSEMBLY).toBe('')
   expect(w.windows[1]!.isEnded).toBe(false)
   expect(w.logs).toContainEqual(expect.stringMatching(/the window's exe did not start \(This program is blocked by group policy\); PowerShell runs it/))
   await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
@@ -596,7 +686,7 @@ test('on Windows with no folder of the user\'s own (no LOCALAPPDATA) no exe is k
   }
   expect(w.windows.map(opened => opened.argv[0])).toEqual([POWERSHELL, POWERSHELL])
   for (const opened of w.windows) {
-    expect(opened.env.QUICK_PEEK_ASSEMBLY).toBeUndefined()
+    expect(opened.env.QUICK_PEEK_ASSEMBLY).toBe('')
     expect(opened.env.QUICK_PEEK_TYPES).toBe(WINDOWS_TYPES)
   }
 })
