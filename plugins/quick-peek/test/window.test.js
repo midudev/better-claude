@@ -2,8 +2,8 @@
 // out a file, a file of code, a folder and a PDF without showing them (QUICK_PEEK_DRY), and says how
 // large it would be; the exe does too, started on its own. They write in a temp folder made for them,
 // where the exe is compiled before them, and removed after. Elsewhere they are skipped, folder and all.
-// `npm run test:node`
-import { after, before, describe, test } from 'node:test'
+// `bun test`
+import { afterAll, beforeAll, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -12,7 +12,6 @@ import { join } from 'node:path'
 
 import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES } from '../hooks/window.ts'
 
-const skip = process.platform !== 'win32' && 'the window is Windows\''
 // The folder the tests write in, and the exe compiled there before them: made by the suite.
 let folder
 let assembly
@@ -50,8 +49,8 @@ function pdf () {
   return `${out}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
 }
 
-describe('the Windows window', { skip }, () => {
-  before(() => {
+describe.skipIf(process.platform !== 'win32')('the Windows window', () => {
+  beforeAll(() => {
     folder = mkdtempSync(join(tmpdir(), 'quick-peek-'))
     assembly = join(folder, WINDOWS_BUILD)
     // The exe that the tests starting it on their own need, whichever of them runs.
@@ -62,23 +61,23 @@ describe('the Windows window', { skip }, () => {
   })
 
   // An exe that just ended may be held a moment.
-  after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  afterAll(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
 
-  test('compiles the window and lays out a file: its picture, name, details and folder, and the hint', t => {
+  test('compiles the window and lays out a file: its picture, name, details and folder, and the hint', () => {
     const file = join(folder, 'data.bin')
     writeFileSync(file, 'x'.repeat(2048))
     // Compiled anew, in a folder of its own, to time it.
     const fresh = join(folder, 'fresh', WINDOWS_BUILD)
     const { said, status, ms } = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_HINT: 'click: show in Explorer', QUICK_PEEK_ASSEMBLY: fresh })
-    t.diagnostic(`first run, compiling: ${ms} ms`)
+    console.log(`first run, compiling: ${ms} ms`)
     assert.equal(status, 0, said)
     assert.match(said, DRY)
     assert.equal(said.match(DRY)[3], '4')
     // Compiled once: the next run loads it.
-    t.diagnostic(`next run, compiled: ${run({ QUICK_PEEK_FILE: file, QUICK_PEEK_ASSEMBLY: fresh }).ms} ms`)
+    console.log(`next run, compiled: ${run({ QUICK_PEEK_FILE: file, QUICK_PEEK_ASSEMBLY: fresh }).ms} ms`)
     // The exe on its own, as later hovers start it: the same window.
     const direct = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_HINT: 'click: show in Explorer' }, { isDirect: true })
-    t.diagnostic(`the exe on its own: ${direct.ms} ms`)
+    console.log(`the exe on its own: ${direct.ms} ms`)
     assert.equal(direct.status, 0, direct.said)
     assert.equal(direct.said.match(DRY)?.[0], said.match(DRY)[0])
   })
@@ -158,11 +157,11 @@ describe('the Windows window', { skip }, () => {
     assert.match(said, DRY)
   })
 
-  test('a PDF whose page does not come in time shows the window all the same, without it', t => {
+  test('a PDF whose page does not come in time shows the window all the same, without it', () => {
     const file = join(folder, 'slow.pdf')
     writeFileSync(file, pdf())
     const { said, status, ms } = run({ QUICK_PEEK_FILE: file, QUICK_PEEK_PDF_MS: '1' })
-    t.diagnostic(`given 1 ms: ${ms} ms, ${said.match(DRY)?.[0]}`)
+    console.log(`given 1 ms: ${ms} ms, ${said.match(DRY)?.[0]}`)
     assert.equal(status, 0, said)
     assert.match(said, DRY)
   })

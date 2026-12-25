@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { createModelResolver, resolveSmart } from '../src/smart/resolve.js'
 
 const items = [{ id: 1, text: 'add tests' }, { id: 2, text: 'update the README' }]

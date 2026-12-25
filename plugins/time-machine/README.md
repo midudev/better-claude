@@ -84,7 +84,7 @@ Most of it is `git add -A` walking the tree, git's own floor; about 35 ms is the
 
 ## How it works
 
-One hooks module ([`hooks/register.tsx`](hooks/register.tsx)) over plain modules in `src/`, each tested on its own with `node --test`:
+One hooks module ([`hooks/register.tsx`](hooks/register.tsx)) over plain modules in `src/`, each tested on its own with `bun test`:
 
 - [`src/git.js`](src/git.js): snapshots, moves and refs, run through `$.process.run`.
 - [`src/states.js`](src/states.js): the history as data: which states the files are made of, the next id, the merge after a hot reload.
@@ -104,7 +104,7 @@ The hooks:
 ```bash
 claude plugin validate ./plugins/time-machine          # from the repository root
 claude plugin test ./plugins/time-machine              # hooks/register.test.tsx against the engine
-node --test "plugins/time-machine/test/*.test.js"      # src/: git against a real git, the rest pure
+bun test plugins/time-machine/test/                    # src/: git against a real git, the rest pure
 ```
 
 MIT © DiegoMarty

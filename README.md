@@ -47,6 +47,17 @@ This repository is the marketplace: [`.claude-plugin/marketplace.json`](.claude-
 
 ## Development
 
-Each plugin has its own folder and manifest. Run `npm test` at the root to run up to five suites in parallel, with output grouped by suite. Use `npm run test:node` for the Node tests (After, Image Preview and Time Machine), `npm run test:mod` for the tests against the Claude Code engine and `npm run validate` to validate the marketplace and all plugins.
+Each plugin has its own folder and manifest. Run these commands from the repository root with Bun 1.5 or newer. The unit tests need Git. The hook tests and manifest checks also need the Claude Code CLI.
+
+```bash
+bun test                # unit tests, no dependencies to install
+bun run test:unit       # the same tests in parallel, as in CI
+bun run test:mod        # hook tests against the Claude Code engine
+bun run test            # both suites, with output grouped by plugin
+bun run validate        # marketplace and plugin manifests
+bun check               # all mods and their hook tests
+```
+
+For the first type check, open `claude --plugin-dir ./plugins/image-preview` once from this checkout. Claude Code writes its API declarations into the plugin's `.claude-plugin/types/` folder. The root `tsconfig.json` uses that one copy for every mod.
 
 MIT © Miguel Ángel Durán (midudev)

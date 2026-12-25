@@ -1,9 +1,8 @@
-// The git side against a real git, on throwaway repositories: `node --test`.
-import { spawn } from 'node:child_process'
+// The git side against a real git, on throwaway repositories: `bun test`.
 import { access, appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { availableParallelism, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, describe, test } from 'node:test'
+import { afterAll, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
 
 import { MoveBlocked, REF_ROOT, changes, forget, keep, locate, move, pin, prune, snapshot, treeOf } from '../src/git.js'
@@ -11,37 +10,26 @@ import { MoveBlocked, REF_ROOT, changes, forget, keep, locate, move, pin, prune,
 // The person's own git settings (signing, hooks, a file system monitor) stay out of the tests.
 const GIT_ENV = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }
 
-/**
- * `$.process.run`, as the engine gives it, over node's child_process: it resolves with the exit
- * code, writes `stdin` and closes it, and REJECTS when the command cannot start (no such program),
- * as the engine does.
- */
-function run (argv, init = {}) {
-  return new Promise((resolve, reject) => {
-    // Without stdin to send, the child starts with its input closed: writing to a child that has
-    // already exited is an EPIPE, and on a fast runner git often exits first
-    const hasStdin = init.stdin !== undefined
-    const child = spawn(argv[0], argv.slice(1), { cwd: init.cwd, env: { ...process.env, ...GIT_ENV, ...init.env }, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', chunk => { stdout += chunk })
-    child.stderr.on('data', chunk => { stderr += chunk })
-    child.on('error', reject)
-    child.on('close', code => resolve({ exitCode: code ?? 1, stdout, stderr }))
-    if (hasStdin) {
-      // A child may exit before it reads all of it (check-ignore with nothing ignored): not a failure
-      child.stdin.on('error', () => {})
-      child.stdin.end(init.stdin)
-    }
+/** Match the engine's $.process.run, including a rejected promise when the program cannot start. */
+async function run (argv, init = {}) {
+  const child = Bun.spawn(argv, {
+    cwd: init.cwd,
+    env: { ...process.env, ...GIT_ENV, ...init.env },
+    stdin: init.stdin === undefined ? 'ignore' : new Blob([init.stdin]),
+    stdout: 'pipe',
+    stderr: 'pipe'
   })
+  const [exitCode, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()])
+  return { exitCode, stdout, stderr }
 }
 
 /** The same, on a machine without `cp` (Windows outside Git Bash). */
 const runWithoutCp = (argv, init) => argv[0] === 'cp' ? Promise.reject(new Error('spawn cp ENOENT')) : run(argv, init)
 
 // One repository is made with git, with and without its first commit; each test gets a copy.
-const templates = mkdtemp(join(tmpdir(), 'time-machine-template-')).then(async root => {
-  after(() => rm(root, { recursive: true, force: true }))
+const root = await mkdtemp(join(tmpdir(), 'time-machine-'))
+afterAll(() => rm(root, { recursive: true, force: true }))
+async function makeTemplates () {
   const dir = join(root, 'empty')
   await mkdir(dir)
   await run(['git', 'init', '-q'], { cwd: dir })
@@ -56,32 +44,30 @@ const templates = mkdtemp(join(tmpdir(), 'time-machine-template-')).then(async r
   await run(['git', 'add', '.'], { cwd: committed })
   await run(['git', 'commit', '-q', '-m', 'first'], { cwd: committed })
   return { empty: dir, committed }
-})
+}
+const templates = await makeTemplates()
 
-async function repository (t, { commit = true } = {}) {
-  const from = await templates
-  const dir = await mkdtemp(join(tmpdir(), 'time-machine-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  await cp(commit ? from.committed : from.empty, dir, { recursive: true })
+async function repository ({ commit = true } = {}) {
+  const dir = await mkdtemp(join(root, 'repo-'))
+  await cp(commit ? templates.committed : templates.empty, dir, { recursive: true })
   return { dir, sh: (...argv) => run(['git', ...argv], { cwd: dir }), file: name => join(dir, name) }
 }
 
 const exists = path => access(path).then(() => true, () => false)
 
-// Every test owns a separate repository. Limit simultaneous Git processes on small runners.
-describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, () => {
-  test('locate finds the repository, and nothing outside one', async t => {
-    const { dir } = await repository(t)
+// Every test owns a separate repository. CI limits concurrency on small runners.
+describe.concurrent('Git snapshots', () => {
+  test('locate finds the repository, and nothing outside one', async () => {
+    const { dir } = await repository()
     const repo = await locate(run, dir, 's')
     assert.ok(repo.gitDir.endsWith('.git'))
     assert.equal(repo.index, `${repo.gitDir}/time-machine-s.index`)
-    const outside = await mkdtemp(join(tmpdir(), 'time-machine-none-'))
-    t.after(() => rm(outside, { recursive: true, force: true }))
+    const outside = await mkdtemp(join(root, 'none-'))
     assert.equal(await locate(run, outside, 's'), null)
   })
 
-  test('a move brings back edits, deletes new files and recreates removed ones', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a move brings back edits, deletes new files and recreates removed ones', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await writeFile(file('untracked.txt'), 'kept\n')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'turn 1')
@@ -111,8 +97,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('diff', '--cached', '--name-only')).stdout.trim(), '')
   })
 
-  test('ignored files are neither kept nor touched', async t => {
-    const { dir, file } = await repository(t)
+  test('ignored files are neither kept nor touched', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     await writeFile(file('secret.env'), 'KEY=1\n')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'turn 1')
@@ -121,8 +107,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('secret.env'), 'utf8'), 'KEY=2\n')
   })
 
-  test('changes counts lines per file', async t => {
-    const { dir, file } = await repository(t)
+  test('changes counts lines per file', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const a = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
     await writeFile(file('a.txt'), 'one\ntwo\nthree\n')
@@ -131,8 +117,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.deepEqual(await changes(run, repo, a.tree, a.tree), [])
   })
 
-  test('works in a repository with no commit yet, and with no git identity', async t => {
-    const { dir, file, sh } = await repository(t, { commit: false })
+  test('works in a repository with no commit yet, and with no git identity', async () => {
+    const { dir, file, sh } = await repository({ commit: false })
     await sh('config', '--unset', 'user.name')
     const repo = await locate(run, dir, 's')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'turn 1')
@@ -141,8 +127,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('a.txt'), 'utf8'), 'one\n')
   })
 
-  test('prune drops only the old snapshots', async t => {
-    const { dir, sh } = await repository(t)
+  test('prune drops only the old snapshots', async () => {
+    const { dir, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await snapshot(run, repo, `${REF_ROOT}/s/1`, 'one')
     const later = Date.now() + 8 * 24 * 60 * 60 * 1000
@@ -151,8 +137,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('for-each-ref', REF_ROOT)).stdout.trim(), '')
   })
 
-  test('paths with spaces and accents, binaries and renames all count', async t => {
-    const { dir, file } = await repository(t)
+  test('paths with spaces and accents, binaries and renames all count', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
     await mkdir(file('my dir'))
@@ -169,8 +155,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     ])
   })
 
-  test('a jump never overwrites an ignored file: it refuses and says which', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a jump never overwrites an ignored file: it refuses and says which', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     // config.local.json is snapshotted before it is ignored…
     await writeFile(file('config.local.json'), 'old\n')
@@ -186,8 +172,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('config.local.json'), 'utf8'), 'precious\n')
   })
 
-  test('a jump that turns a folder back into a file refuses when the folder holds an ignored file', async t => {
-    const { dir, file } = await repository(t)
+  test('a jump that turns a folder back into a file refuses when the folder holds an ignored file', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     await writeFile(file('config'), 'a file\n')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
@@ -200,8 +186,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('config/secret.env'), 'utf8'), 'precious\n')
   })
 
-  test('a jump that brings back a folder refuses when an ignored file has its name, however deep', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a jump that brings back a folder refuses when an ignored file has its name, however deep', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await mkdir(file('out/deep'), { recursive: true })
     await writeFile(file('out/deep/a.txt'), 'kept\n')
@@ -233,8 +219,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('out/other.txt'), 'utf8'), 'mine\n')
   })
 
-  test('a snapshot after the first asks git in two steps, and changes in one process', async t => {
-    const { dir, file } = await repository(t)
+  test('a snapshot after the first asks git in two steps, and changes in one process', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const before = await treeOf(run, repo)
     await writeFile(file('a.txt'), 'two\n')
@@ -254,8 +240,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.deepEqual(calls, ['diff'])
   })
 
-  test('a file that becomes ignored leaves the snapshots: no secret is kept', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a file that becomes ignored leaves the snapshots: no secret is kept', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await writeFile(file('.env'), 'KEY=placeholder\n')
     await snapshot(run, repo, `${REF_ROOT}/s/1`, 'before ignoring')
@@ -280,8 +266,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('ls-tree', '--name-only', tracked.tree)).stdout.split('\n').includes('.env'), true)
   })
 
-  test('a session that starts in the middle of a merge conflict recovers once it is resolved', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a session that starts in the middle of a merge conflict recovers once it is resolved', async () => {
+    const { dir, file, sh } = await repository()
     await sh('checkout', '-qb', 'other')
     await writeFile(file('a.txt'), 'theirs\n')
     await sh('commit', '-qam', 'theirs')
@@ -298,8 +284,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('show', `${snap.tree}:a.txt`)).stdout, 'both\n')
   })
 
-  test('without cp, the index starts empty and snapshots still work', async t => {
-    const { dir, file } = await repository(t)
+  test('without cp, the index starts empty and snapshots still work', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(runWithoutCp, dir, 's')
     const before = await snapshot(runWithoutCp, repo, `${REF_ROOT}/s/1`, 'a')
     await writeFile(file('a.txt'), 'two\n')
@@ -307,8 +293,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('a.txt'), 'utf8'), 'one\n')
   })
 
-  test('HEAD moving between snapshots (a commit, a checkout) is followed', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('HEAD moving between snapshots (a commit, a checkout) is followed', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
     await writeFile(file('c.txt'), 'committed\n')
@@ -320,10 +306,9 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('show', `${snap.tree}:c.txt`)).stdout, 'edited\n')
   })
 
-  test('a linked worktree has its own index: snapshots and moves stay in it', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('a linked worktree has its own index: snapshots and moves stay in it', async () => {
+    const { dir, file, sh } = await repository()
     const linked = `${dir}-linked`
-    t.after(() => rm(linked, { recursive: true, force: true }))
     await sh('worktree', 'add', '-q', linked)
     const repo = await locate(run, linked, 's')
     assert.notEqual(repo.gitDir, (await locate(run, dir, 's')).gitDir)
@@ -335,8 +320,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('a.txt'), 'utf8'), 'one\n')
   })
 
-  test('two sessions in one repository each keep an index of their own', async t => {
-    const { dir, file } = await repository(t)
+  test('two sessions in one repository each keep an index of their own', async () => {
+    const { dir, file } = await repository()
     const a = await locate(run, dir, 'a')
     const b = await locate(run, dir, 'b')
     await writeFile(file('a.txt'), 'two\n')
@@ -347,8 +332,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await exists(b.index), true)
   })
 
-  test('pin points a ref at a commit; keep with no HEAD makes a root commit', async t => {
-    const { dir, sh } = await repository(t, { commit: false })
+  test('pin points a ref at a commit; keep with no HEAD makes a root commit', async () => {
+    const { dir, sh } = await repository({ commit: false })
     const repo = await locate(run, dir, 's')
     const { tree, head } = await treeOf(run, repo)
     assert.equal(head, null)
@@ -358,8 +343,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('rev-parse', `${REF_ROOT}/s/9`)).stdout.trim(), commit)
   })
 
-  test('prune drops a thousand old refs in one go', async t => {
-    const { dir, sh } = await repository(t)
+  test('prune drops a thousand old refs in one go', async () => {
+    const { dir, sh } = await repository()
     const repo = await locate(run, dir, 's')
     const { commit } = await snapshot(run, repo, `${REF_ROOT}/s/0`, 'one')
     await run(['git', 'update-ref', '--stdin'], { cwd: dir, stdin: Array.from({ length: 1000 }, (_, i) => `create ${REF_ROOT}/s/${i + 1} ${commit}\n`).join('') })
@@ -371,8 +356,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('for-each-ref', REF_ROOT)).stdout.trim(), '')
   })
 
-  test('a listing cut at the engine\'s output limit keeps its whole entries only', async t => {
-    const { dir, file } = await repository(t)
+  test('a listing cut at the engine\'s output limit keeps its whole entries only', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
     for (const name of ['one.txt', 'two.txt', 'three.txt']) await writeFile(file(name), 'x\n')
@@ -388,8 +373,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.ok(listed.every(entry => ['one.txt', 'three.txt', 'two.txt'].includes(entry.path)))
   })
 
-  test('a path with a tab in its name keeps it, and the ignored-file check sees it', { skip: process.platform === 'win32' && 'no tabs in Windows file names' }, async t => {
-    const { dir, file, sh } = await repository(t)
+  test.skipIf(process.platform === 'win32')('a path with a tab in its name keeps it, and the ignored-file check sees it', async () => {
+    const { dir, file, sh } = await repository()
     const repo = await locate(run, dir, 's')
     await writeFile(file('a\tb.txt'), 'old\n')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
@@ -406,8 +391,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await readFile(file('a\tb.txt'), 'utf8'), 'precious\n')
   })
 
-  test('a move whose list of added files comes back cut refuses, and touches nothing', async t => {
-    const { dir, file } = await repository(t)
+  test('a move whose list of added files comes back cut refuses, and touches nothing', async () => {
+    const { dir, file } = await repository()
     const repo = await locate(run, dir, 's')
     const before = await snapshot(run, repo, `${REF_ROOT}/s/1`, 'a')
     await writeFile(file('a.txt'), 'two\n')
@@ -426,8 +411,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal(await exists(file('new.txt')), false)
     assert.ok(before.tree)
   })
-  test('an index another session removed starts over: a tracked file .gitignore matches stays in the snapshots', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('an index another session removed starts over: a tracked file .gitignore matches stays in the snapshots', async () => {
+    const { dir, file, sh } = await repository()
     await writeFile(file('x.cfg'), 'tracked\n')
     await sh('add', 'x.cfg')
     await sh('commit', '-q', '-m', 'x')
@@ -443,8 +428,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('ls-tree', '--name-only', second.tree)).stdout.includes('x.cfg'), true)
   })
 
-  test('without an index of its own nothing runs: the repository\'s staging area stays as it was', async t => {
-    const { dir, file, sh } = await repository(t)
+  test('without an index of its own nothing runs: the repository\'s staging area stays as it was', async () => {
+    const { dir, file, sh } = await repository()
     await writeFile(file('staged.txt'), 'staged\n')
     await sh('add', 'staged.txt')
     await writeFile(file('loose.txt'), 'not staged\n')
@@ -454,8 +439,8 @@ describe('Git snapshots', { concurrency: Math.min(6, availableParallelism()) }, 
     assert.equal((await sh('diff', '--cached', '--name-only')).stdout.trim(), 'staged.txt')
   })
 
-  test('locate gets the working tree and Git directory in a single process', async t => {
-    const { dir } = await repository(t)
+  test('locate gets the working tree and Git directory in a single process', async () => {
+    const { dir } = await repository()
     let calls = 0
     const repo = await locate((...args) => { calls++; return run(...args) }, dir, 'fast')
     assert.ok(repo?.top && repo.gitDir.endsWith('/.git'))

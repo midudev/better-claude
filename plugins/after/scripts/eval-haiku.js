@@ -1,7 +1,7 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Checks the real model against a set of cases, with the same prompt and reply parsing the
 // mod uses (the mod asks through $.model.complete; this script through `claude -p`).
-// Costs a few cents of your Claude usage and needs the `claude` CLI logged in: `npm run eval`.
+// Costs a few cents of your Claude usage and needs the `claude` CLI logged in: `bun run eval`.
 import { spawn } from 'node:child_process'
 import { createModelResolver, resolveSmart } from '../src/smart/resolve.js'
 

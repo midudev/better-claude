@@ -17,24 +17,25 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [24, 26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: oven-sh/setup-bun@v2
         with:
-          node-version: ${{ matrix.node }}
-      - run: npm run test:node
+          bun-version: 1.5.0
+      - run: bun run test:unit
 
   mod:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: oven-sh/setup-bun@v2
         with:
-          node-version: 24
-      - run: npm install -g @anthropic-ai/claude-code
-      - run: npm run validate
-      - run: npm run test:mod
+          bun-version: 1.5.0
+      - run: |
+          bun install --global @anthropic-ai/claude-code
+          echo "$(bun pm bin -g)" >> "$GITHUB_PATH"
+      - run: bun run validate
+      - run: bun run test:mod

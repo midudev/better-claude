@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { executeCommand } from '../src/commands/execute.js'
 import { memoryQueue, seed, texts } from './helpers.js'
 

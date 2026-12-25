@@ -1,0 +1,7 @@
+{
+  "extends": "./plugins/image-preview/.claude-plugin/types/tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true
+  },
+  "include": ["plugins/*/hooks/**/*", "plugins/*/types/**/*", "plugins/*/src/**/*"]
+}

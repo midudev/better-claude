@@ -19,15 +19,15 @@
     "agents"
   ],
   "engines": {
-    "node": ">=24.0.0"
+    "bun": ">=1.5.0"
   },
   "scripts": {
-    "test": "node scripts/test.mjs",
-    "test:node": "node scripts/test.mjs node",
-    "test:mod": "node scripts/test.mjs mod",
-    "test:watch": "node --test --watch \"plugins/after/test/*.test.js\"",
-    "typecheck": "npx -y -p typescript@7 tsc -p plugins/after",
-    "validate": "node scripts/test.mjs validate",
-    "eval": "node plugins/after/scripts/eval-haiku.js"
+    "test": "bun scripts/test.mjs",
+    "test:unit": "bun test --parallel=3 --max-concurrency=6 --timeout=120000",
+    "test:mod": "bun scripts/test.mjs mod",
+    "test:watch": "bun test --watch plugins/after/test/",
+    "typecheck": "bun check --no-script",
+    "validate": "bun scripts/test.mjs validate",
+    "eval": "bun plugins/after/scripts/eval-haiku.js"
   }
 }

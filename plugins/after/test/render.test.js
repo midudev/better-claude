@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { takeNext } from '../src/core/queue.js'
 import { describeStatus, renderMessage } from '../src/ui/render.js'
 import { seed } from './helpers.js'

@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { onTestFinished, test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -11,9 +11,9 @@ test('Windows compiles the bundled popup without reusing a DLL from the temp fol
   assert.match(WINDOWS, /Add-Type .*?-TypeDefinition @'\npublic class ImagePreviewPopup/)
 })
 
-test('Windows creates a per-monitor popup and fits the picture at the pointer’s scale', { skip: process.platform !== 'win32' }, t => {
+test.skipIf(process.platform !== 'win32')('Windows creates a per-monitor popup and fits the picture at the pointer’s scale', () => {
   const temp = mkdtempSync(join(tmpdir(), 'image-preview-'))
-  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  onTestFinished(() => rmSync(temp, { recursive: true, force: true }))
   const stale = join(temp, 'image-preview-popup-2.dll')
   writeFileSync(stale, 'incomplete')
 

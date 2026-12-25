@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { RESPONSE_SCHEMA, SYSTEM, SYSTEM_PROMPT, buildUserMessage, parseReply, parseResponse } from '../src/smart/protocol.js'
 
 const items = [{ id: 7, text: 'add tests' }, { id: 9, text: 'update\nthe README' }]
