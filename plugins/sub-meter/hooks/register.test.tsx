@@ -15,7 +15,12 @@ const LIMITS: SessionRateLimit[] = [
 function world (on: On, rateLimits: SessionRateLimit[] = LIMITS) {
   const clock = mock.clock(on, { now: NOW })
   const store: Record<string, unknown> = {}
-  on('store.get', ($, e) => ({ value: store[e.key] }))
+  const reads: { pending?: Promise<void> } = {}
+  on('store.get', async ($, e) => {
+    const value = store[e.key]
+    if (e.key === 'limits' && reads.pending) await reads.pending
+    return { value }
+  })
   on('store.set', ($, e) => {
     store[e.key] = JSON.parse(JSON.stringify(e.value))
     return { value: undefined }
@@ -48,7 +53,7 @@ function world (on: On, rateLimits: SessionRateLimit[] = LIMITS) {
     isCleared = true
     await $.classic.SessionStart({ source: 'clear' })
   }
-  return { clock, store, clear }
+  return { clock, store, clear, reads }
 }
 
 // The built-in that runs first and sends classic.SessionStart on past every plugin a person installs.
@@ -163,6 +168,33 @@ test('an unknown display takes turns, as the default does', { options: { display
   expect(await (await footer($)).find({ type: 'Text', text: '5h' })).toBeDefined()
   await w.clock.advance(8000)
   expect(await (await footer($)).find({ type: 'Text', text: 'week' })).toBeDefined()
+})
+
+test('skips malformed saved windows and ignores unusable reset times', async ($, on) => {
+  const w = world(on, [])
+  w.store.limits = [null, { kind: 'seven_day', percentUsed: 'unknown' }, { ...LIMITS[0], resetsAt: 'missing' }]
+  await startSession($)
+  const ui = await footer($)
+  expect(await ui.find({ type: 'Text', text: ' 58%' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /NaN/ })).toBeUndefined()
+  w.store.at = NOW + 1000
+  w.store.limits = [{ kind: 'five_hour' }]
+  await w.clock.advance(8000)
+  expect(await ui.find({ type: 'Text', text: ' 58%' })).toBeDefined()
+})
+
+test('a late read of the shared store cannot replace a newer measurement', async ($, on) => {
+  const w = world(on, [LIMITS[0]!])
+  await startSession($)
+  w.store.at = NOW + 1000
+  w.store.limits = [{ ...LIMITS[0], percentUsed: 71 }]
+  let release = () => {}
+  w.reads.pending = new Promise(resolve => { release = () => resolve() })
+  await w.clock.advance(8000)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ ...LIMITS[0]!, percentUsed: 91 }], changed: ['rateLimits'] })
+  release()
+  await w.clock.settle()
+  expect(await (await footer($)).find({ type: 'Text', text: ' 91%' })).toBeDefined()
 })
 
 test('adopts a newer reading another session left in the shared store', { options: { display: 'session' } }, async ($, on) => {

@@ -43,11 +43,13 @@ let reading: Limit[] = []
 let tickTimer: { cancel: () => void } | undefined
 let rotateTimer: { cancel: () => void } | undefined
 
-/** The subscription windows the meter shows, in order, from what the engine measured. */
+/** The subscription windows the meter shows, in order. A saved reading may be incomplete. */
 const windowsOf = (rateLimits: readonly SessionRateLimit[]): Limit[] =>
   WINDOWS.flatMap(kind => {
-    const found = rateLimits.find(limit => limit.kind === kind)
-    return found ? [{ kind, percentUsed: found.percentUsed, resetsAt: found.resetsAt }] : []
+    const found = rateLimits.find(limit => limit?.kind === kind && Number.isFinite(limit.percentUsed))
+    if (!found) return []
+    const resetsAt = typeof found.resetsAt === 'string' && Number.isFinite(Date.parse(found.resetsAt)) ? found.resetsAt : undefined
+    return [{ kind, percentUsed: found.percentUsed, resetsAt }]
   })
 
 /** Whether a drawing beneath shows nothing: no text, no control (the engine's own node draws `modes`, counted apart). */
@@ -132,13 +134,15 @@ async function remember ($: EngineInterface, found: Limit[]) {
 
 /** Adopts the reading another session left in the shared store, when it is newer than ours. */
 async function syncFromStore ($: EngineInterface) {
-  const at = Number(await $.store.get('at')) || 0
-  if (at <= seenAt) return
+  const at = Number(await $.store.get('at'))
+  if (!Number.isFinite(at) || at <= seenAt) return
   const saved = await $.store.get('limits')
-  if (!Array.isArray(saved)) return
+  if (at <= seenAt || !Array.isArray(saved)) return
+  const found = windowsOf(saved)
+  if (found.length === 0) return
   seenAt = at
-  reading = saved as Limit[]
-  await update($, limits, () => saved as Limit[])
+  reading = found
+  await update($, limits, () => found)
 }
 
 // From the options and session.start: how often the meter takes turns, whether it does, and whether
@@ -164,10 +168,10 @@ async function begin ($: EngineInterface) {
   ])
   const fresh = windowsOf(usage.rateLimits)
   if (fresh.length === 0 && Array.isArray(saved)) {
-    reading = saved as Limit[]
-    await update($, limits, () => saved as Limit[])
+    reading = windowsOf(saved)
+    await update($, limits, () => reading)
   }
-  seenAt = Number(storedAt) || 0
+  seenAt = Number.isFinite(Number(storedAt)) ? Number(storedAt) : 0
 
   await remember($, fresh)
 
