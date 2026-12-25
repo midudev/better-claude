@@ -140,7 +140,7 @@ const startSession = ($: Engine) => $.session.start({ cwd: '/project/app', surfa
 const reply = ($: Engine, text: string, viewport: { columns: number; rows: number; isFullscreen: boolean } = SCREEN) =>
   $.ui.mount({ plugin: 'quick-peek', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-1', props: { text, isFirstOfReply: true }, viewport })
 
-// The terminal shows a card over the path, not a window by the pointer.
+// The terminal itself shows the card.
 const cards = { options: { window: false } }
 
 test('finds absolute, home, relative and bare paths, and cuts what a sentence adds', () => {
@@ -236,14 +236,14 @@ test('a path with a line names it; a file of code or text is known by its name, 
 
 test('a preview shows the first lines, or those around the one named, that one marked and the shared indent cut', () => {
   const ts = languageOf(SOURCE)!
-  expect(excerptOf(indexText(CODE), ts, undefined, 3, true)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
-  const around = excerptOf(indexText(CODE), ts, 5, 3, true)!
+  expect(excerptOf(indexText(CODE), ts, undefined, 3)).toMatchObject({ language: 'TypeScript', count: 7, first: 1, mark: 0, source: "import { run } from './run'\n\n// Starts it" })
+  const around = excerptOf(indexText(CODE), ts, 5, 3)!
   expect(around).toMatchObject({ first: 4, mark: 5, source: 'export async function start (port: number) {\n  const server = await run(port)\n  return server' })
-  expect(excerptOf(indexText('    a\n\tb\n      c'), ts, undefined, 5, true)!.source).toBe('  a\nb\n    c')
+  expect(excerptOf(indexText('    a\n\tb\n      c'), ts, undefined, 5)!.source).toBe('  a\nb\n    c')
   // Past its end, the line names nothing; a file with a NUL, or none, shows no lines.
-  expect(excerptOf(indexText(CODE), ts, 99, 3, true)).toMatchObject({ first: 1, mark: 0 })
-  expect(excerptOf(indexText('G\u0000\u0000x'), ts, undefined, 3, true)).toBeUndefined()
-  expect(excerptOf(indexText('\n  \n'), ts, undefined, 3, true)).toBeUndefined()
+  expect(excerptOf(indexText(CODE), ts, 99, 3)).toMatchObject({ first: 1, mark: 0 })
+  expect(excerptOf(indexText('G\u0000\u0000x'), ts, undefined, 3)).toBeUndefined()
+  expect(excerptOf(indexText('\n  \n'), ts, undefined, 3)).toBeUndefined()
 })
 
 test('wraps as the engine does: a path that does not fit moves down; one longer than a row is cut after a folder', () => {
@@ -446,24 +446,102 @@ test('a click shows the path in Finder; an alt-click opens it', async ($, on) =>
   expect(w.runs.slice(before).filter(argv => argv[0] === 'open')).toEqual([])
 })
 
-test('without a window, each path carries a card the terminal reveals over it', cards, async ($, on) => {
+test('without a window, each path carries a one-line card revealed on hover', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const ui = await reply($, `Listo: ${VIDEO}`)
-  expect(await ui.find({ key: 'card:0:0' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /borrador\.mp4 · 12\.0 MB · .* ago · click: show in folder/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^ 12\.0 MB · \d+ (s|min|h|d) ago $/ })).toBeDefined()
+  // The terminal applies hover styles on the keyed parent. The test kit exposes the tree.
+  const card = await ui.find({ key: 'card:0:0' })
+  expect(card!.children[0]).toMatchObject({ type: 'Client', props: { key: 'path:0:0' } })
+  expect(card!.children[1]).toMatchObject({ type: 'Box', props: { position: 'absolute', top: -1, display: 'none' }, hover: { display: 'flex' } })
   await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
   await w.clock.advance(300)
+  expect(await ui.find({ type: 'Text', in: 'path:0:0' })).toMatchObject({ props: { underline: true } })
   expect(w.windows).toHaveLength(0)
+  await ui.pointer({ type: 'leave', x: 0, y: 0, in: 'path:0:0' })
+  expect(await ui.find({ type: 'Text', in: 'path:0:0' })).toMatchObject({ props: { underline: false } })
 })
 
-test('without a window, the card of a file of code shows its first lines, coloured by the engine', cards, async ($, on) => {
+/** Where the card of the first path sits, from the path's start: its row and column, and how wide it is. */
+const cardAt = async (ui: Awaited<ReturnType<typeof reply>>) => {
+  const [box] = (await ui.findAll({ type: 'Box' })).filter(found => found.props.position === 'absolute')
+  expect(box!.children).toHaveLength(1)
+  return { top: box!.props.top as number, left: box!.props.left as number, width: box!.props.width as number }
+}
+
+test('with no room beside its path, the card goes above and ends where the path does, not over its start', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  const { top, left, width } = await cardAt(await reply($, `Listo: ${VIDEO}`))
+  expect(top).toBe(-1)
+  expect(left).toBe(VIDEO.length - width)
+})
+
+test('on Linux the card sits beside a path that ends its row, clear of the row above', async ($, on) => {
+  const w = world(on, { system: 'Linux' })
+  await startSession($)
+  expect(await cardAt(await reply($, 'Mira src/app.ts'))).toMatchObject({ top: 0, left: 'src/app.ts'.length + 1 })
+  expect(w.reads).toEqual([])
+})
+
+test('with text after its path, the card goes above, and starts where a path shorter than it does', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  expect(await cardAt(await reply($, 'Mira README.md ahora'))).toMatchObject({ top: -1, left: 0 })
+})
+
+test('the card ends inside the reply: a path by its right edge moves it left', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  const at = 47
+  const { top, left, width } = await cardAt(await reply($, `${'x'.repeat(at - 1)} README.md`))
+  // The reply is 58 columns wide: the screen's 60, less the bullet's two.
+  expect(top).toBe(-1)
+  expect(at + left + width).toBe(58)
+})
+
+test('the card sits beside its path while it fits to the last column; one column less and it goes above', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  const path = 'README.md'
+  const place = async (before: string) => {
+    const ui = await reply($, `${before} ${path}`)
+    const card = await cardAt(ui)
+    await ui.unmount()
+    return card
+  }
+  const { width } = await place('Mira')
+  // The column the path starts at for the card, a space after it, to end on the reply's last: 58.
+  const at = 58 - width - 1 - path.length
+  expect(await place('x'.repeat(at - 1))).toMatchObject({ top: 0, left: path.length + 1 })
+  expect((await place('x'.repeat(at))).top).toBe(-1)
+})
+
+test('each part of a path a row cannot hold has its card, inside the reply', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  // The reply is 20 columns wide, less than the card, which takes them all.
+  const ui = await reply($, `Listo: ${VIDEO}`, { ...SCREEN, columns: 22 })
+  expect(await ui.find({ key: 'card:0:0' })).toBeDefined()
+  expect(await ui.find({ key: 'card:0:1' })).toBeDefined()
+  const boxes = (await ui.findAll({ type: 'Box' })).filter(found => found.props.position === 'absolute')
+  expect(boxes.map(({ props }) => [props.top, props.left, props.width])).toEqual([[-1, -'Listo: '.length, 20], [-1, 0, 20]])
+})
+
+test('without a window, the card of a file of code is its size and age, with none of its lines', cards, async ($, on) => {
   world(on)
   await startSession($)
   const ui = await reply($, 'Mira src/app.ts y el vídeo ' + VIDEO)
-  expect(await ui.find({ type: 'Code' })).toMatchObject({ props: { source: CODE.trimEnd(), path: SOURCE, startLine: 1 } })
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
   expect(await ui.find({ key: 'card:0:0' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /app\.ts · \d+ B · .* ago · click: show in folder/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: new RegExp(`^ ${CODE.length} B · \\d+ (s|min|h|d) ago $`) })).toBeDefined()
+})
+
+test('without a window, the card of a folder says so, and how long ago it changed', cards, async ($, on) => {
+  world(on)
+  await startSession($)
+  expect(await (await reply($, `Está en ${FOLDER}`)).find({ type: 'Text', text: /^ folder · \d+ (s|min|h|d) ago $/ })).toBeDefined()
 })
 
 test('on Linux a click asks the file manager to select the path, with no window', async ($, on) => {
@@ -491,52 +569,54 @@ test('under WSL a click asks Windows\' shell through powershell.exe, the path in
   expect(w.runEnvs[at]).toEqual({ QUICK_PEEK_PATH: windows, QUICK_PEEK_OPEN: '0', WSLENV: 'WT_SESSION:QUICK_PEEK_PATH:QUICK_PEEK_OPEN' })
 })
 
-test('a resumed conversation does not display a cached excerpt for a removed file', cards, async ($, on) => {
+test('a resumed conversation does not display a cached link or card for a removed file', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const first = await reply($, 'See src/app.ts.')
   expect(await first.find({ key: 'path:0:0' })).toBeDefined()
+  expect(await first.find({ key: 'card:0:0' })).toBeDefined()
   await first.unmount()
   await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
   delete w.there[SOURCE]
   const other = await reply($, 'See src/app.ts.')
   expect(await other.find({ key: 'path:0:0' })).toBeUndefined()
+  expect(await other.find({ key: 'card:0:0' })).toBeUndefined()
+  expect(w.reads).toEqual([])
 })
 
-test('two links to the same excerpt share a single file read', cards, async ($, on) => {
+test('without a window, a reply with links to a file of code reads no file', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const ui = await reply($, 'See src/app.ts and `src/app.ts`.')
   expect(await ui.find({ key: 'path:1:0' })).toBeDefined()
-  expect(w.reads).toEqual([SOURCE])
+  expect(w.reads).toEqual([])
 })
 
 test('an excerpt near EOF keeps CRLF line numbers and counts the final unterminated line', () => {
   const text = 'first\r\n'.repeat(10000) + 'second\r\nlast'
   const ts = languageOf('a.ts')!
   for (const ending of ['', '\r\n']) {
-    expect(excerptOf(indexText(text + ending), ts, 10002, 3, true)).toMatchObject({
+    expect(excerptOf(indexText(text + ending), ts, 10002, 3)).toMatchObject({
       count: 10002, first: 10000, mark: 10002, source: 'first\nsecond\nlast'
     })
   }
 })
 
-test('different lines of a file share one read and get distinct cards', cards, async ($, on) => {
+test('links to different lines of a file each keep their line, and read no file', cards, async ($, on) => {
   const w = world(on)
   await startSession($)
   const ui = await reply($, 'See src/app.ts:2 and `src/app.ts:6`.')
   expect(await ui.find({ key: 'path:0:0' })).toMatchObject({ props: { props: { line: 2 } } })
   expect(await ui.find({ key: 'path:1:0' })).toMatchObject({ props: { props: { line: 6 } } })
-  expect(w.reads).toEqual([SOURCE])
+  expect(w.reads).toEqual([])
 })
 
-test('card excerpts across index boundaries leave highlighting to the terminal', () => {
+test('an excerpt across index boundaries starts at the right line and tokenizes each of its lines', () => {
   const file = indexText(Array.from({ length: 1025 }, (_, i) => String(i + 1)).join('\r\n'))
   for (const mark of [256, 257, 259, 514, 515, 1025]) {
-    const card = excerptOf(file, languageOf(SOURCE)!, mark, 8, false)!
-    expect(card.source.split('\n')[mark - card.first]).toBe(String(mark))
-    expect(card.lines).toBeUndefined()
-    expect(card.height).toBe(8)
+    const excerpt = excerptOf(file, languageOf(SOURCE)!, mark, 8)!
+    expect(excerpt.source.split('\n')[mark - excerpt.first]).toBe(String(mark))
+    expect(excerpt.lines).toHaveLength(8)
   }
 })
 

@@ -21,7 +21,7 @@
     "window": {
       "type": "boolean",
       "title": "Preview in a window",
-      "description": "On macOS and Windows, show the preview in a small window by the pointer: the file's thumbnail, its kind, size and age (its date, on Windows). Off, the terminal shows a one-line card over the path.",
+      "description": "On macOS and Windows, show a preview by the pointer with the file's thumbnail or code. When off, the terminal shows size and age beside the path or one row above it.",
       "default": true
     }
   }

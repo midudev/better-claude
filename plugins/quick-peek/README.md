@@ -15,7 +15,7 @@ A Claude Code mod: the paths in Claude's replies become links. Hover one and a p
 
 - **Which paths**: absolute (`/Users/…`), from home (`~/…`), relative (`./x`, `src/app.ts`, `README.md`: from the folder the shell is in, else from the project's, so they still lead somewhere after a `cd`), with or without backticks, and with a `:line` or `:line:column` after them. Only the paths that lead to a file or a folder become links; the rest stay as Claude wrote them. Inside backticks a path may hold spaces.
 - **Hover**: the path is underlined and, once the pointer rests on it, a small window opens by the pointer, above it and to its right, without taking the focus: the file's Quick Look thumbnail (a video's frame, an image, a PDF's or a document's first page), else its icon; its name, its kind, size and age as your system words them, and the folder it is in. A folder shows its icon and its first entries. Move off the path and it closes.
-- **Code**: a file of code or text (`.js`, `.ts`, `.tsx`, `.html`, `.css`, `.json`, `.md`, `.py`, `.go`, `.rs`, `.sh`, `.yml`, a `Dockerfile`, a `.env` and many more) shows its first 20 lines instead, numbered and coloured, its language and how many lines it has under them. A path with a line (`src/app.ts:42`) shows the lines around it, that one lit.
+- **Code in the preview window**: a file of code or text (`.js`, `.ts`, `.tsx`, `.html`, `.css`, `.json`, `.md`, `.py`, `.go`, `.rs`, `.sh`, `.yml`, a `Dockerfile`, a `.env` and many more) shows its first 20 lines instead, numbered and coloured, its language and how many lines it has under them. A path with a line (`src/app.ts:42`) shows the lines around it, that one lit.
 - **Click**: Finder opens the folder with the file selected (`open -R`). **Option-click** (**Alt-click** on Windows) opens the file itself, with its app.
 
 A path a row cannot hold is drawn in parts, cut after a `/`, and each part is the link. Hovering needs the mouse, so it needs Claude Code's fullscreen interface (`"tui": "fullscreen"` in your settings, or `/config`).
@@ -25,7 +25,7 @@ A path a row cannot hold is drawn in parts, cut after a `/`, and each part is th
 | System | Click | Hover |
 | --- | --- | --- |
 | macOS | Finder, the file selected | A window by the pointer, with the Quick Look thumbnail |
-| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card over the path: name, size, age; a file of code, its first 8 lines under it |
+| Linux | The file manager, the file selected (`org.freedesktop.FileManager1`), else its folder with `xdg-open` | A one-line card beside the path: its size (`folder` for a folder) and how long ago it changed |
 | Windows | Explorer, asked through PowerShell without starting a new one (each `explorer.exe` left a process behind): the file selected (`SHOpenFolderAndSelectItems`), a folder opened in its own window, the window shown in front. Where PowerShell is held to its constrained language (AppLocker, WDAC) or its helper cannot be compiled, Explorer is started as before, and so it is where PowerShell may not run at all. Paths in Windows form (`C:\Users\…`, `C:/Users/…`), relative, from home, and as Git Bash writes them (`/c/Users/…`) | A window by the pointer, with the shell's thumbnail (a PDF's first page, rendered by Windows itself): nothing to install |
 | WSL | Windows' Explorer, asked the same way through `powershell.exe`, the path turned into its Windows form by `wslpath -w` | The card |
 
@@ -46,8 +46,8 @@ Turn the window off with the **Preview in a window** option (`/config`) to get t
 - A path is looked at when the reply is drawn; one created later becomes a link the next time the reply is drawn (scrolling it into view).
 - Dragging to select text that starts on a path does not select: the path takes the pointer.
 - A window stays a minute at most, and closes when another app comes to the front or the pointer goes a few rows away (the terminal does not say when the pointer leaves it).
-- The card is drawn over the rows above the path (nine for a file of code): on the first rows on screen it is cut.
-- A file of code over 1 MB, or one with what text never holds (a NUL), shows its thumbnail or icon, not its lines. Its colours come from a small highlighter of the mod's own in the window, and from Claude Code's in the card; lines inside a block comment that opens above them are coloured as code.
+- The card is drawn beside the path. With text after the path, or no room, it is drawn over the row above: on the first row on screen it is cut.
+- A file of code over 1 MB, or one with what text never holds (a NUL), shows its thumbnail or icon, not its lines. Its colours come from a small highlighter of the mod's own; lines inside a block comment that opens above them are coloured as code.
 - An SVG is a picture: it shows its thumbnail, not its source.
 - Option-click needs the terminal to report the Option key with the click; some keep Option-click for themselves. On Windows, Windows Terminal and VS Code's terminal report Alt with the click.
 
@@ -63,7 +63,7 @@ One hooks module ([`hooks/register.tsx`](hooks/register.tsx)), a surface module 
 - PowerShell compiles the window in memory for PDFs, when the cache is unavailable or when Windows blocks direct execution. It renders a PDF’s first page with `Windows.Data.Pdf`. Other files use the shell’s thumbnail (`IShellItemImageFactory`) or icon. Code excerpts fit in a Windows environment variable (32,767 characters). PowerShell removes the C# source and excerpt from the compiler’s environment to keep it under 64 KB.
 - A window opens once the pointer rests on a path, so crossing a list of paths starts no program. A program that cannot show that path (`skip: …`: it is gone, or the path is too long) changes nothing: the next path opens as before. One that says the system shows no window (`error: …`) turns the window off for the session, and so does one that fails to start on macOS, or three in a row on Windows: the terminal shows the cards. On Windows an exe that does not start has PowerShell show that window, and the next hover tries the exe again.
 - A file of code or text is known by its name. The mod reads it with `$.fs.read`, cuts the lines a preview shows (around the line the path names), and colours them with a regex highlighter per language; the window is told them as JSON (`QUICK_PEEK_CODE`) and draws them on a plate, one monospaced label a line, in place of the thumbnail.
-- Without a window, each part of a path is a keyed `Box` holding a card drawn `display: "none"`, which the terminal reveals while the pointer is on the path, with no hook running. A file of code adds its lines to the card as a `Code` element, which Claude Code colours with its own highlighter.
+- Without a window, the card uses file metadata only. Each part of a path is a keyed `Box` holding a card drawn `display: "none"`, which the terminal reveals while the pointer is on the path, with no hook running.
 
 ## Development
 
