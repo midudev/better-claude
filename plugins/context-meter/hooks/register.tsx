@@ -8,7 +8,8 @@ const SYNC_MS = 2000
 const percent = atom({ plugin: 'context-meter', key: 'percent' } as const, null as Fill)
 
 // One count at a time: a check that comes while one runs leaves it be.
-let isCounting = false
+let revision = 0
+let counting: number | undefined
 let lastFill: Fill = null
 let timer: Timer | undefined
 
@@ -32,15 +33,22 @@ async function show ($: EngineInterface, next: Fill) {
  * until the next response. `canCount` false only takes a figure (the start, which counting would hold up).
  */
 async function sync ($: EngineInterface, context: SessionContextUsage, canCount: boolean) {
-  if (context.percent !== undefined) return show($, { value: context.percent, isEstimate: false })
-  if (lastFill?.isEstimate || !canCount || isCounting) return
+  if (context.percent !== undefined) {
+    revision++
+    counting = undefined
+    return show($, { value: context.percent, isEstimate: false })
+  }
+  if (lastFill?.isEstimate || !canCount || counting !== undefined) return
 
-  isCounting = true
+  const request = ++revision
+  counting = request
   try {
     const { breakdown } = (await $.session.usage({ breakdown: 'full' })).context
+    // A measurement or a change of conversation supersedes an unfinished count.
+    if (request !== revision) return
     await show($, breakdown ? { value: breakdown.percentage, isEstimate: true } : null)
   } finally {
-    isCounting = false
+    if (counting === request) counting = undefined
   }
 }
 
@@ -50,7 +58,11 @@ async function begin ($: EngineInterface) {
   else await sync($, context, false)
   // A resume or a rewind changes the fill without a measurement, so the meter reads the figure
   // again (the plain call is free) and counts when the engine has none.
-  timer = $.clock.every(SYNC_MS, async () => { await sync($, (await $.session.usage()).context, true) })
+  timer = $.clock.every(SYNC_MS, async () => {
+    const request = revision
+    const { context } = await $.session.usage()
+    if (request === revision) await sync($, context, true)
+  })
 }
 
 export const register: Register = (on, options) => {
@@ -58,7 +70,8 @@ export const register: Register = (on, options) => {
   const dangerAt = typeof options.dangerAt === 'number' ? options.dangerAt : 75
   const colorFor = (value: number) => (value >= dangerAt ? 'error' : value >= warnAt ? 'warning' : undefined)
   let interactive = true
-  isCounting = false
+  revision++
+  counting = undefined
   lastFill = null
   timer?.cancel()
   timer = undefined
@@ -66,7 +79,8 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     timer?.cancel()
     timer = undefined
-    isCounting = false
+    revision++
+    counting = undefined
     lastFill = null
     interactive = e.isInteractive || e.surface != null
     if (interactive) await begin($)
@@ -85,6 +99,8 @@ export const register: Register = (on, options) => {
   // A /clear or a /resume goes on in this process with no session.start after it: the checks go
   // on, and the new conversation, which holds no fill yet, is shown its own at the next one.
   on('session.end', ($, e, next) => {
+    revision++
+    counting = undefined
     lastFill = null
     if (e.reason === 'clear' || e.reason === 'resume') return next(e)
     timer?.cancel()
