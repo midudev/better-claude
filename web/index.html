@@ -1481,7 +1481,7 @@
       const CHANGES = `https://github.com/${REPO}/commits/main/plugins`
       const LIBS = [
         ['https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js', 'sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi'],
-        ['https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js', 'sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a'],
+        ['https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js', 'sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL'],
         ['https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js', 'sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp']
       ]
       const LANGUAGES = { ts: 'typescript', tsx: 'typescript', js: 'javascript', mjs: 'javascript', json: 'json', md: 'markdown', py: 'python', sh: 'bash', yml: 'yaml', yaml: 'yaml', css: 'css', html: 'xml', svg: 'xml' }
@@ -1496,12 +1496,17 @@
       const tabs = $$('[data-tab]', reader)
       const panelLinks = $$('.links a[data-panel]')
       const pluginOf = el => $('[data-install]', el.closest('.links')).dataset.install
-      const titles = {}
+      const titles = Object.create(null)
       $$('.plugin').forEach(li => { titles[$('[data-install]', li).dataset.install] = $('h2', li).textContent })
       const esc = text => text.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
       const note = html => `<p class="reader-note">${html}</p>`
       const LOADING = note('loading<span class="cursor" aria-hidden="true"></span>')
-      const failed = url => note(`Could not read it from GitHub. <a href="${url}" target="_blank" rel="noopener">Open it there</a>.`)
+      const failed = url => note(`Could not read it from GitHub. <a href="${esc(url)}" target="_blank" rel="noopener">Open it there</a>.`)
+      // Git paths are literal. Only their separators have meaning in a URL.
+      const encodeFile = file => file.split('/').map(encodeURIComponent).join('/')
+      function decodeFile (path) {
+        try { return decodeURIComponent(path) } catch { return undefined }
+      }
 
       // Source needs only the highlighter. Share it with the docs and retry failed scripts individually.
       const scripts = new Map()
@@ -1558,7 +1563,8 @@
       }
 
       function codeHtml (text, file) {
-        const language = LANGUAGES[file.slice(file.lastIndexOf('.') + 1)] ?? 'plaintext'
+        const extension = file.slice(file.lastIndexOf('.') + 1)
+        const language = Object.hasOwn(LANGUAGES, extension) ? LANGUAGES[extension] : 'plaintext'
         const body = text.replace(/\n$/, '')
         const numbers = Array.from({ length: body.split('\n').length }, (_, i) => i + 1).join('\n')
         return `<div class="code-in"><div class="gutter" aria-hidden="true">${numbers}</div><pre><code class="hljs">${hljs.highlight(body, { language, ignoreIllegals: true }).value}</code></pre></div>`
@@ -1569,17 +1575,27 @@
         const base = `${BLOB}plugins/${name}/`
         const doc = document.createElement('article')
         doc.className = 'doc'
-        doc.innerHTML = DOMPurify.sanitize(marked.parse(markdown))
+        doc.append(DOMPurify.sanitize(marked.parse(markdown), {
+          RETURN_DOM_FRAGMENT: true,
+          USE_PROFILES: { html: true },
+          ALLOW_DATA_ATTR: false,
+          FORBID_TAGS: ['style', 'form'],
+          FORBID_ATTR: ['style']
+        }))
         $$('a[href]', doc).forEach(a => {
           const href = a.getAttribute('href')
           if (href.startsWith('#')) return
-          const url = new URL(href, base)
+          let url
+          try { url = new URL(href, base) } catch { a.removeAttribute('href'); return }
           const path = url.origin + url.pathname
-          if (!/^[a-z][a-z\d+.-]*:/i.test(href) && path.startsWith(base)) a.dataset.file = path.slice(base.length)
+          const file = path.startsWith(base) && decodeFile(path.slice(base.length))
+          if (file && !/^[a-z][a-z\d+.-]*:/i.test(href)) a.dataset.file = file
           else Object.assign(a, { target: '_blank', rel: 'noopener' })
           a.href = url.href
         })
-        $$('img[src]', doc).forEach(img => { img.src = new URL(img.getAttribute('src'), `${RAW}plugins/${name}/`).href })
+        $$('img[src]', doc).forEach(img => {
+          try { img.src = new URL(img.getAttribute('src'), `${RAW}plugins/${name}/`).href } catch { img.removeAttribute('src') }
+        })
         $$('pre code', doc).forEach(code => hljs.highlightElement(code))
         return doc
       }
@@ -1599,7 +1615,7 @@
         const [, kind = '', scope = '', said = subject] = /^(\w+)(?:\(([^)]*)\))?!?:\s*(.+)$/.exec(subject) ?? []
         const plugin = titles[scope] ?? scope
         const title = inline(said.charAt(0).toUpperCase() + said.slice(1)).replace(/#(\d+)/g, `<a href="https://github.com/${REPO}/issues/$1" target="_blank" rel="noopener">#$1</a>`)
-        return `<article class="change"><p class="change-head">${plugin ? `<span class="change-plugin">${esc(plugin)}</span>` : ''}${KINDS[kind] ? `<span class="change-kind">${KINDS[kind]}</span>` : ''}<a class="change-sha" href="https://github.com/${REPO}/commit/${sha}" target="_blank" rel="noopener">${sha.slice(0, 7)}</a></p><h3>${title}</h3>${bodyHtml(rest.join('\n'))}</article>`
+        return `<article class="change"><p class="change-head">${plugin ? `<span class="change-plugin">${esc(plugin)}</span>` : ''}${Object.hasOwn(KINDS, kind) ? `<span class="change-kind">${KINDS[kind]}</span>` : ''}<a class="change-sha" href="https://github.com/${REPO}/commit/${encodeURIComponent(sha)}" target="_blank" rel="noopener">${esc(sha.slice(0, 7))}</a></p><h3>${title}</h3>${bodyHtml(rest.join('\n'))}</article>`
       }
       function dayOf (date) {
         const day = new Date(date).setHours(0, 0, 0, 0)
@@ -1667,7 +1683,7 @@
           return
         }
         readerOut.href = `${TREE}plugins/${name}`
-        const raw = file => `${RAW}plugins/${name}/${file}`
+        const raw = file => `${RAW}plugins/${name}/${encodeFile(file)}`
         // Start the usual entry point alongside the first tree request. The tree
         // still decides which file to show, including for links to a specific file.
         if (!tree && !reading.file) {
@@ -1685,9 +1701,13 @@
         if (!current()) return
         files = sortFiles(files)
         const file = files.includes(reading.file) ? reading.file : firstFile(files)
+        if (!file) {
+          readerBody.innerHTML = failed(readerOut.href)
+          return
+        }
         reading.file = file
-        history.replaceState({ reader: true }, '', `#${name}/source/${file}`)
-        readerOut.href = `${BLOB}plugins/${name}/${file}`
+        history.replaceState({ reader: true }, '', `#${name}/source/${encodeFile(file)}`)
+        readerOut.href = `${BLOB}plugins/${name}/${encodeFile(file)}`
         // Keep the navigation itself, including its horizontal scroll on mobile.
         if (drawnFiles !== name) {
           readerBody.innerHTML = `<div class="src"><nav class="files" aria-label="Files">${filesHtml(files, file)}</nav><div class="code" tabindex="0"></div></div>`
@@ -1715,7 +1735,7 @@
           if (highlighted.size === 2) highlighted.delete(highlighted.keys().next().value)
           highlighted.set(url, code.firstElementChild)
         } catch (error) {
-          if (current()) code.innerHTML = failed(`${BLOB}plugins/${name}/${file}`)
+          if (current()) code.innerHTML = failed(readerOut.href)
         }
       }
 
@@ -1740,7 +1760,7 @@
           if (a.dataset.panel === tab && pluginOf(a) === name) a.setAttribute('aria-current', 'true')
           else a.removeAttribute('aria-current')
         })
-        const hash = isUpdates ? '#updates' : `#${name}/${tab}${file ? `/${file}` : ''}`
+        const hash = isUpdates ? '#updates' : `#${name}/${tab}${file ? `/${encodeFile(file)}` : ''}`
         if (!wasOpen && push) {
           history.pushState({ reader: true }, '', hash)
           pushed = true
@@ -1777,7 +1797,7 @@
       function fromHash () {
         if (location.hash === '#updates') return { name: 'updates', tab: 'updates' }
         const match = /^#([\w-]+)\/(docs|source)(?:\/(.+))?$/.exec(location.hash)
-        return match && titles[match[1]] ? { name: match[1], tab: match[2], file: match[3] && decodeURIComponent(match[3]) } : null
+        return match && titles[match[1]] ? { name: match[1], tab: match[2], file: match[3] && decodeFile(match[3]) } : null
       }
 
       addEventListener('popstate', () => {
