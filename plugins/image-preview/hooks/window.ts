@@ -159,7 +159,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $largest = if ($env:IMAGE_PREVIEW_SIZE) { [int]$env:IMAGE_PREVIEW_SIZE } else { 800 }
 $life = if ($env:IMAGE_PREVIEW_LIFE) { [int]$env:IMAGE_PREVIEW_LIFE } else { 120 }
 # A form that shows without taking the focus, as a tool window, topmost, the pointer passing through.
-# Compile the bundled source in memory. Never load a previous window’s DLL from the temp folder.
+# Compile the bundled source in memory for each window. A DLL in the temp folder
+# could belong to another program or be incomplete after an interrupted build.
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
 public class ImagePreviewPopup : System.Windows.Forms.Form {
   protected override bool ShowWithoutActivation { get { return true; } }
