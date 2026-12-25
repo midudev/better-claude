@@ -3,12 +3,13 @@
 // large it would be; the exe does too, started on its own. They write in a temp folder made for them,
 // where the exe is compiled before them, and removed after. Elsewhere they are skipped, folder and all.
 // `bun test`
+import { dlopen } from 'bun:ffi'
 import { afterAll, beforeAll, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, toNamespacedPath } from 'node:path'
 
 import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES } from '../hooks/window.ts'
 
@@ -113,12 +114,25 @@ describe.skipIf(process.platform !== 'win32')('the Windows window', () => {
     const inside = join(folder, 'reserved')
     mkdirSync(join(inside, 'sub'), { recursive: true })
     writeFileSync(join(inside, 'a.txt'), 'a')
-    // A Unix shell makes one with `> nul`; only the long form of its path names it.
-    writeFileSync(`\\\\?\\${join(inside, 'nul')}`, 'x')
-    const { said, status } = run({ QUICK_PEEK_FILE: inside })
-    assert.equal(status, 0, said)
-    // The name, the details, three entries (a.txt, nul, sub), the folder it is in.
-    assert.equal(said.match(DRY)[3], '6')
+    // Bun can redirect writes to the NUL device even with an extended path.
+    // Pass that path straight to Win32 to create and remove a real directory entry.
+    const win = dlopen('kernel32.dll', {
+      CopyFileW: { args: ['ptr', 'ptr', 'i32'], returns: 'i32' },
+      DeleteFileW: { args: ['ptr'], returns: 'i32' }
+    })
+    const wide = name => Buffer.from(toNamespacedPath(join(inside, name)) + '\0', 'utf16le')
+    const reserved = wide('nul')
+    try {
+      assert.ok(win.symbols.CopyFileW(wide('a.txt'), reserved, 1))
+      assert.ok(readdirSync(inside).includes('nul'))
+      const { said, status } = run({ QUICK_PEEK_FILE: inside })
+      assert.equal(status, 0, said)
+      // The name, the details, three entries (a.txt, nul, sub), the folder it is in.
+      assert.equal(said.match(DRY)[3], '6')
+    } finally {
+      win.symbols.DeleteFileW(reserved)
+      win.close()
+    }
   })
 
   test('renders a PDF\'s first page: a portrait page makes a window taller than wide', () => {
