@@ -2,18 +2,23 @@ import type { Register } from 'claude-code'
 
 const MARK = '+'
 
-// Set by the prompt that starts the turn, cleared when the turn ends.
-let hardTurn = false
-
 export const register: Register = on => {
+  let hardTurn = false
+
+  on('session.end', ($, e, next) => {
+    hardTurn = false
+    return next(e)
+  })
+
   on('prompt.submit', async ($, e, next) => {
     const isMarked = e.text.startsWith(MARK)
     const isMidTurn = e.turnId !== undefined
+    const previous = hardTurn
     // Typed over a running turn, a prompt without the mark takes nothing from the one that has it.
     if (isMarked || !isMidTurn) hardTurn = isMarked
     const result = await next(isMarked ? { ...e, text: e.text.slice(MARK.length).trimStart() } : e)
-    // A prompt that was dropped starts no turn: the next one is not its own.
-    if (isMarked && !isMidTurn && result.drop !== undefined) hardTurn = false
+    // Dropping a follow-up leaves the running turn's effort unchanged.
+    if (isMarked && result.drop !== undefined) hardTurn = isMidTurn && previous
     return result
   })
 

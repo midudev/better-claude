@@ -12,8 +12,10 @@ function world (on: On, { drop }: { drop?: string } = {}) {
     return drop === undefined ? { text: e.text } : { drop }
   })
   on('turn.complete', ($, e) => ({ text: e.answer }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('turn.step', async function* ($, e) {
     efforts.push(e.effort)
+    yield* [] // A complete response with no streaming deltas.
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
   })
   return { prompts, efforts }
@@ -71,6 +73,21 @@ test('the turn goes on at max effort after a subagent ends, or a prompt without 
 test('a marked prompt that was dropped leaves the next turn alone', async ($, on) => {
   const w = world(on, { drop: 'not now' })
   await submit($, '+plan the refactor')
+  await step($, 'low')
+  expect(w.efforts).toEqual(['low'])
+})
+
+test('a dropped mid-turn prompt cannot change the ongoing effort', async ($, on) => {
+  const w = world(on, { drop: 'not now' })
+  await submit($, '+more tests', 't1')
+  await step($, 'low')
+  expect(w.efforts).toEqual(['low'])
+})
+
+test('changing conversation ends a marked turn even without turn.complete', async ($, on) => {
+  const w = world(on)
+  await submit($, '+plan')
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
   await step($, 'low')
   expect(w.efforts).toEqual(['low'])
 })
