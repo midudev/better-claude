@@ -159,11 +159,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $largest = if ($env:IMAGE_PREVIEW_SIZE) { [int]$env:IMAGE_PREVIEW_SIZE } else { 800 }
 $life = if ($env:IMAGE_PREVIEW_LIFE) { [int]$env:IMAGE_PREVIEW_LIFE } else { 120 }
 # A form that shows without taking the focus, as a tool window, topmost, the pointer passing through.
-# Compiled once into the temp folder, then loaded from there: compiling takes a second.
-$assembly = Join-Path $env:TEMP 'image-preview-popup-2.dll'
-if (-not (Test-Path $assembly)) {
-  try {
-  Add-Type -OutputAssembly $assembly -OutputType Library -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+# Compiled for each window, in memory: a file kept in the temp folder to load the next time could be
+# another program's by then, or one a compile left cut short.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
 public class ImagePreviewPopup : System.Windows.Forms.Form {
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override System.Windows.Forms.CreateParams CreateParams {
@@ -198,11 +196,6 @@ public static class ImagePreviewDpi {
   }
 }
 '@
-  } catch {
-    # Another preview compiling it at the same time: its file is used.
-  }
-}
-Add-Type -Path $assembly
 [ImagePreviewDpi]::PerMonitor()
 try { $image = [System.Drawing.Image]::FromFile($env:IMAGE_PREVIEW_FILE) } catch { [Console]::Out.WriteLine('error: cannot read the image'); exit 1 }
 $cursor = [System.Windows.Forms.Cursor]::Position

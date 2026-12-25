@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WINDOWS } from '../hooks/window.ts'
@@ -50,4 +50,26 @@ Write-Output 'ok'
   assert.ifError(result.error)
   assert.equal(result.status, 0, result.stderr || result.stdout)
   assert.equal(result.stdout.trim(), 'ok')
+})
+
+test('Windows never loads a popup helper it finds in the temp folder, nor leaves one there', { skip: process.platform !== 'win32' }, t => {
+  const temp = mkdtempSync(join(tmpdir(), 'image-preview-'))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+
+  // The name earlier versions compiled into, then loaded from: whatever is there now is not ours.
+  const planted = 'image-preview-popup-2.dll'
+  writeFileSync(join(temp, planted), 'not the helper')
+
+  // Up to the helper's first use: no image is read and no window opens.
+  const script = WINDOWS.slice(0, WINDOWS.indexOf('try { $image =')) + "Write-Output 'ok'"
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    env: { ...process.env, TEMP: temp, TMP: temp },
+    encoding: 'utf8',
+    timeout: 30000
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  assert.equal(result.stdout.trim(), 'ok')
+  assert.deepEqual(readdirSync(temp), [planted])
 })
