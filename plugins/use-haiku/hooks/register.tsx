@@ -43,6 +43,12 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('session.end', ($, e, next) => {
+    pending = false
+    lastMarked = undefined
+    return next(e)
+  })
+
   // The mark lights up in the box as soon as it is typed.
   on('prompt.edit', async ($, e, next) => {
     const box = await next(e)
@@ -110,7 +116,7 @@ export const register: Register = on => {
 
     // Cleared before next(e): a plugin beneath may start the next turn from here (After does).
     const turn = await read($, haikuTurn)
-    if (turn !== null) await $.state.set(TURN, null)
+    if (turn === e.turnId) await $.state.set(TURN, null)
     const result = await next(e)
     if (turn !== e.turnId || e.reason !== 'answer' || e.usage === undefined || !isInteractive) return result
 

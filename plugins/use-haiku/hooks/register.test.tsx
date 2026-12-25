@@ -14,6 +14,7 @@ function world (on: On) {
   const models: Record<string, string[]> = {}
   const toasts: string[] = []
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('prompt.submit', ($, e) => {
     prompts.push(e.text)
     contexts.push(e.context)
@@ -23,6 +24,7 @@ function world (on: On) {
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('turn.step', async function* ($, e) {
     (models[e.agentId ?? 'main'] ??= []).push(e.model)
+    yield* [] // A complete response with no streaming deltas.
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
   })
   on('agent.spawn', ($, e) => ({ model: e.model ?? e.parentModel, agentId: e.description }))
@@ -114,6 +116,24 @@ test('the next turn goes back to the session model once a Haiku turn ends', asyn
   await complete($, 't1')
   await submit($, 'longer question')
   await $.turn.start({ turnId: 't2', text: 'longer question' })
+  await step($, 't2')
+  expect(w.models.main).toEqual([SESSION])
+})
+
+test('a late completion of another turn leaves the current Haiku turn alone', async ($, on) => {
+  const w = world(on)
+  await submit($, '_find the bug')
+  await $.turn.start({ turnId: 't2', text: 'find the bug' })
+  await complete($, 't1', SESSION)
+  await step($, 't2')
+  expect(w.models.main).toEqual([HAIKU])
+})
+
+test('a pending mark does not carry across a change of conversation', async ($, on) => {
+  const w = world(on)
+  await submit($, '_find the bug')
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  await $.turn.start({ turnId: 't2', text: 'another task' })
   await step($, 't2')
   expect(w.models.main).toEqual([SESSION])
 })
