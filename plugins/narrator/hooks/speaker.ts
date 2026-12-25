@@ -182,7 +182,7 @@ function Speak-Command {
     # the speak command's whole tree instead of leaving it talking over the next narration.
     $parentPid = $PID
     $childPid = $process.Id
-    $watchExpression = 'while (Get-Process -Id ' + $parentPid + ' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 100 }; & taskkill.exe /PID ' + $childPid + ' /T /F *> $null'
+    $watchExpression = 'while (Get-Process -Id ' + $parentPid + ' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 100 }; & "$env:SystemRoot\System32\taskkill.exe" /PID ' + $childPid + ' /T /F *> $null'
     $watchEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($watchExpression))
     $watchdog = Start-Process -FilePath $hostPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $watchEncoded) -WindowStyle Hidden -PassThru
     Say "voice $speaker"
@@ -199,7 +199,7 @@ function Speak-Command {
       $watchdog.Dispose()
     }
     if ($process -and -not $process.HasExited) {
-      & taskkill.exe /PID $process.Id /T /F *> $null
+      & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F *> $null
     }
     if ($process) { $process.Dispose() }
   }
@@ -350,16 +350,17 @@ $voices | Sort-Object Language, Name -Unique | ForEach-Object { $_.Name + [char]
 /**
  * Linux: runs the synthesizer given as its arguments (spd-say, which speaks with whatever voice
  * speech-dispatcher is set up with, or espeak-ng), writing a `.` while it runs. Ended, or once
- * nobody reads, it ends the synthesizer and runs NARRATOR_STOP, which silences speech-dispatcher.
+ * nobody reads, it ends the synthesizer and stops speech-dispatcher when that was the speaker.
  * It also runs a speak command of the person's own, on macOS too: NARRATOR_SPEAKER then names it.
  */
 export const LINUX = String.raw`
 "$@" &
 pid=$!
+program=$1
 stop () {
   pkill -TERM -P "$pid" 2>/dev/null
   kill "$pid" 2>/dev/null
-  if [ -n "$NARRATOR_STOP" ]; then $NARRATOR_STOP >/dev/null 2>&1; fi
+  if [ "$program" = spd-say ]; then spd-say -S >/dev/null 2>&1; fi
   exit 0
 }
 trap stop TERM INT HUP PIPE
@@ -402,7 +403,7 @@ export function encodedCommand (script: string) {
 }
 
 /** How PowerShell runs one of these scripts: no profile, no prompts, no script policy in the way. */
-export const powershell = (script: string, program = 'powershell') => [program, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
+export const powershell = (script: string, program: string) => [program, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
 
 /**
  * The line every speaker waits in on macOS and Linux, shared by every window: it runs the speaker

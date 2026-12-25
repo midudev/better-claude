@@ -7,6 +7,7 @@ import { languageOf } from './register'
 import { WINDOWS } from './speaker'
 import { finalQuestion, guessLanguage, parseNarration, plain, withQuestion } from './text'
 
+const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const USAGE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
 type Spoken = { argv: string[]; env: Record<string, string>; isEnded: boolean }
@@ -91,7 +92,7 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
     let stdout = ''
     if (e.argv[0] === 'uname') stdout = `${system}\n`
     else if (e.argv[0] === 'sh') stdout = tools
-    else if (['osascript', 'powershell', 'powershell.exe'].includes(e.argv[0]!)) stdout = voices
+    else if (['osascript', POWERSHELL, 'powershell.exe'].includes(e.argv[0]!)) stdout = voices
     else if (e.argv.includes('-L') || e.argv.includes('--voices')) stdout = table
     const error = processErrors.find(program => e.argv[0] === program)
     return { value: { exitCode: error ? 1 : 0, stdout, stderr: error ? 'unavailable' : '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -276,7 +277,7 @@ test('/narrator test previews a named Windows voice', async ($, on) => {
   await startSession($)
   const result = await narrator($, 'test Microsoft Helena')
   expect(result.text).toBe('Narrator: previewed Microsoft Helena.')
-  expect(w.spoken[0]!.argv[0]).toBe('powershell')
+  expect(w.spoken[0]!.argv[0]).toBe(POWERSHELL)
   expect(w.spoken[0]!.env.NARRATOR_VOICE).toBe('Microsoft Helena')
 })
 
@@ -548,7 +549,7 @@ test('on Windows a speak command runs through PowerShell with the narration and 
   const speech = w.nextSpeech()
   await turn($)
   await speech
-  expect(w.spoken[0]!.argv[0]).toBe('powershell')
+  expect(w.spoken[0]!.argv[0]).toBe(POWERSHELL)
   expect(w.spoken[0]!.env).toMatchObject({
     NARRATOR_SPEAKER: 'my-voice --quiet',
     NARRATOR_TEXT: 'He añadido el narrador y los tests pasan.',
@@ -577,7 +578,7 @@ test('stopping a Windows speak command kills its whole process tree', { options:
   await $.prompt.submit({ text: 'stop it', wait: false, origin: { kind: 'composer' } })
   await w.clock.advance(100)
   expect((await preview).text).toBe('Narrator: preview stopped.')
-  expect(w.runs).toContainEqual(['taskkill.exe', '/PID', '42', '/T', '/F'])
+  expect(w.runs).toContainEqual(['C:\\Windows\\System32\\taskkill.exe', '/PID', '42', '/T', '/F'])
 })
 
 test('with no language set, the switch shows none and the narrator follows the request', async ($, on) => {
@@ -825,13 +826,14 @@ test('without a narration from the model, the answer itself is read, as plain te
   expect(w.spoken[0]!.env.NARRATOR_LANG).toBe('es')
 })
 
-test('Windows speaks through PowerShell', async ($, on) => {
-  const w = world(on, { store: { enabled: true }, env: { OS: 'Windows_NT' } })
+test('Windows uses the system PowerShell and only the configured speak command', async ($, on) => {
+  const w = world(on, { store: { enabled: true }, env: { OS: 'Windows_NT', SystemRoot: 'D:\\Windows\\' } })
   await startSession($)
   const speech = w.nextSpeech()
   await turn($)
   await speech
-  expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['powershell', '-NoProfile'])
+  expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile'])
+  expect(w.spoken[0]!.env.NARRATOR_SPEAKER).toBe('')
   expect(w.spoken[0]!.env.NARRATOR_LANG).toBe('es')
   expect(w.spoken[0]!.env.NARRATOR_TICKET).toBe('0000000000000')
 })
@@ -854,7 +856,8 @@ test('Linux speaks with speech-dispatcher in the language Haiku names', async ($
   await speech
   expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['sh', '-c'])
   expect(w.spoken[0]!.argv.slice(7)).toEqual(['narrator', 'spd-say', '-w', '-l', 'es', '-r', '18', '--', 'He añadido el narrador y los tests pasan.'])
-  expect(w.spoken[0]!.env.NARRATOR_STOP).toBe('spd-say -S')
+  expect(behindLine(w.spoken[0]!)[2]).toContain('spd-say -S')
+  expect(behindLine(w.spoken[0]!)[2]).not.toContain('$NARRATOR_STOP')
 })
 
 test('at speed 1 speech-dispatcher keeps the rate it is set up with', { options: { speed: 1 } }, async ($, on) => {
@@ -1088,6 +1091,22 @@ test('/recap silences a narration that was still speaking', async ($, on) => {
   await recap($)
   await w.clock.advance(100)
   expect(w.spoken[0]!.isEnded).toBe(true)
+})
+
+test('switching conversations forgets the previous request, answer and narration', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  await startSession($)
+  const speech = w.nextSpeech()
+  await turn($, { prompt: 'previous conversation' })
+  await speech
+  await w.settled()
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  expect((await narrator($, 'again')).text).toBe('Narrator: nothing said yet.')
+  expect((await narrator($, 'read')).text).toBe('Narrator: no answer to read yet.')
+  await turn($, { prompt: '' })
+  await w.settled()
+  expect(w.prompts.at(-1)).not.toContain('previous conversation')
+  expect(w.spoken).toHaveLength(2)
 })
 
 test('/narrator again says the last narration again, with no model call', async ($, on) => {
