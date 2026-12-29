@@ -603,7 +603,8 @@ export const register: Register = (on, options) => {
 
   // Typing or sending a prompt closes a preview: what is under the pointer may move.
   on('prompt.edit', ($, e, next) => {
-    if (hovered) {
+    // The pointer may be on the window, off its path: nothing is hovered, and the window is open.
+    if (hovered || window) {
       hovered = undefined
       closeWindow()
     }

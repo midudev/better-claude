@@ -174,10 +174,13 @@ function run () {
     let png = $.NSData.dataWithContentsOfFile(path)
     if (png.isNil() || png.length < 4) return false
     const isPng = ObjC.unwrap(png.subdataWithRange($.NSMakeRange(0, 4)).base64EncodedStringWithOptions(0)) === 'iVBORw=='
+    // Decoded before the pasteboard is cleared, a PNG too: a broken file leaves what was on it.
+    const whole = $.NSImage.alloc.initWithData(png)
+    if (whole.isNil()) return false
+    const pixels = whole.TIFFRepresentation
+    if (pixels.isNil()) return false
     if (!isPng) {
-      const whole = $.NSImage.alloc.initWithData(png)
-      if (whole.isNil()) return false
-      const bitmap = $.NSBitmapImageRep.imageRepWithData(whole.TIFFRepresentation)
+      const bitmap = $.NSBitmapImageRep.imageRepWithData(pixels)
       if (bitmap.isNil()) return false
       png = bitmap.representationUsingTypeProperties(4, $({}))
       if (png.isNil()) return false
