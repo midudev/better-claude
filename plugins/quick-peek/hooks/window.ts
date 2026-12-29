@@ -294,11 +294,11 @@ function run () {
   const app = $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier
   const end = Date.now() + (Number(read('QUICK_PEEK_LIFE')) || 60) * 1000
   const within = (spot, box) => spot.x >= box.x && spot.x < box.x + box.width && spot.y >= box.y && spot.y < box.y + box.height
-  // With the button the pointer may go from the path to the window: it ends away from both.
+  // With the button the pointer may go from the path to the window: it ends rows away
+  // from both. Sideways it does not count: the path may be long, and the mod knows when it is left.
   const slack = 30
-  const reach = { x: Math.min(x, mouse.x) - slack, y: Math.min(y, mouse.y) - slack }
-  reach.width = Math.max(x + outer.width, mouse.x) + slack - reach.x
-  reach.height = Math.max(y + outer.height, mouse.y) + slack - reach.y
+  const low = Math.min(y, mouse.y) - slack
+  const high = Math.max(y + outer.height, mouse.y) + slack
   const whole = { x, y, width: outer.width, height: outer.height }
   let isLit = false
   let isPressed = false
@@ -319,7 +319,7 @@ function run () {
       if (isPressed && isOver) button.text.stringValue = copy() ? 'Copied' : 'Failed'
       isPressed = false
     } else if (type !== 0) $.NSApplication.sharedApplication.sendEvent(event)
-    if (!within(spot, reach) || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== app) return
+    if (spot.y < low || spot.y >= high || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== app) return
     if (Date.now() - said >= 100) {
       said = Date.now()
       say(within(spot, whole) ? 'in' : '.')
