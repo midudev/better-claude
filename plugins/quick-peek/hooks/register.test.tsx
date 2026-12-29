@@ -10,6 +10,7 @@ import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, buildName, encodedCommand, explo
 
 const VIDEO = '/Users/ana/videos/borrador.mp4'
 const FOLDER = '/Users/ana/videos'
+const SHOT = '/Users/ana/videos/screenshot.PNG'
 const README = '/project/app/README.md'
 const SOURCE = '/project/app/src/app.ts'
 const PDF = '/Users/ana/docs/cv.pdf'
@@ -30,7 +31,7 @@ const SCREEN = { columns: 60, rows: 40, isFullscreen: true }
 function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', program = 'shows', isCompiled = false, existsMs = 0, refused = [] }: { system?: string; env?: Record<string, string>; cwd?: string; program?: 'shows' | 'fails' | 'crashes once' | 'exe blocked' | 'skips once' | 'split' | 'osascript fails'; isCompiled?: boolean; existsMs?: number; refused?: string[] } = {}) {
   const clock = mock.clock(on, { now: 0 })
   mock.env(on, { HOME: '/Users/ana', ...env })
-  const there: Record<string, 'file' | 'dir'> = { [VIDEO]: 'file', [FOLDER]: 'dir', [README]: 'file', [SOURCE]: 'file', [HIDDEN]: 'file', [PDF]: 'file', [NUMBERS]: 'file' }
+  const there: Record<string, 'file' | 'dir'> = { [VIDEO]: 'file', [FOLDER]: 'dir', [SHOT]: 'file', [README]: 'file', [SOURCE]: 'file', [HIDDEN]: 'file', [PDF]: 'file', [NUMBERS]: 'file' }
   // The compiler saves the three bytes "abc". The store holds their SHA-256 separately.
   const helper = { base64: isCompiled ? 'YWJj' : '', isLink: false }
   const store: Record<string, unknown> = isCompiled ? { windowBuild: { name: WINDOWS_BUILD, sha256: BUILD_HASH } } : {}
@@ -74,9 +75,10 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
   })
   // The window's program: it says `shown`, then `.` every tenth of a second till it is ended; or,
   // where the system lets it show none, an error, and it ends.
-  const windows: { argv: string[]; env: Record<string, string>; isEnded: boolean }[] = []
+  // `tick` is what it says: `in`, the pointer is on the window.
+  const windows: { argv: string[]; env: Record<string, string>; isEnded: boolean; tick: string }[] = []
   on('process.spawn', async function * ($, e) {
-    const opened = { argv: [...e.argv], env: { ...e.env }, isEnded: false }
+    const opened = { argv: [...e.argv], env: { ...e.env }, isEnded: false, tick: '.' }
     windows.push(opened)
     try {
       if (program === 'fails') {
@@ -116,7 +118,7 @@ function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', pro
       yield { stream: 'stdout' as const, text: 'shown\n' }
       for (;;) {
         await clock.sleep(100)
-        yield { stream: 'stdout' as const, text: '.\n' }
+        yield { stream: 'stdout' as const, text: `${opened.tick}\n` }
       }
     } finally {
       opened.isEnded = true
@@ -363,6 +365,53 @@ test('a pointer that leaves, comes back and leaves again keeps the one window: o
   await w.clock.advance(400)
   expect(w.windows).toHaveLength(1)
   expect(w.windows[0]!.isEnded).toBe(false)
+})
+
+test('a picture\'s window has the Copy button, and stays with the pointer on it, off its path', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, `Listo: ${SHOT}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(200)
+  expect(w.windows[0]!.env.QUICK_PEEK_COPY).toBe('1')
+  w.windows[0]!.tick = 'in'
+  await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+  await w.clock.advance(700)
+  expect(w.windows[0]!.isEnded).toBe(false)
+})
+
+test('a picture\'s window closes once the pointer has been on it and left', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, `Listo: ${SHOT}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(200)
+  w.windows[0]!.tick = 'in'
+  await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+  await w.clock.advance(700)
+  w.windows[0]!.tick = '.'
+  await w.clock.advance(900)
+  expect(w.windows[0]!.isEnded).toBe(true)
+})
+
+test('a picture\'s window the pointer never goes to closes once it is off the path', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, `Listo: ${SHOT}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(200)
+  await ui.pointer({ type: 'leave', x: 3, y: 0, in: 'path:0:0' })
+  await w.clock.advance(800)
+  expect(w.windows[0]!.isEnded).toBe(true)
+})
+
+test('only a picture, and only on macOS, has the Copy button', async ($, on) => {
+  const w = world(on)
+  await startSession($)
+  const ui = await reply($, `Listo: ${VIDEO}`)
+  await ui.pointer({ type: 'enter', x: 0, y: 0, in: 'path:0:0' })
+  await w.clock.advance(200)
+  expect(w.windows[0]!.env.QUICK_PEEK_COPY).toBe('')
 })
 
 test('a pointer crossing paths opens no window; resting on one opens its own', async ($, on) => {

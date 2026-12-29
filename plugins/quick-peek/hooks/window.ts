@@ -2,18 +2,20 @@
 // macOS's, run by `osascript`, and Windows', an exe PowerShell compiles, with what it needs in the
 // environment (QUICK_PEEK_FILE, the path; QUICK_PEEK_LIFE, how many seconds at most it stays;
 // QUICK_PEEK_HINT, the line that says what a click does; QUICK_PEEK_CODE, for a file of code or
-// text, the lines it shows as JSON, an `Excerpt` without its source). It writes `shown` once the
+// text, the lines it shows as JSON, an `Excerpt` without its source; on macOS QUICK_PEEK_COPY, `1`
+// for a picture, a button that copies it). It writes `shown` once the
 // window is up, then a `.` every tenth of a second, so the one reading it is woken to end it, and
 // it ends when nobody reads. Else a line saying why: `skip: …`, this path it cannot show (gone, a
 // path too long), or `error: …`, this system shows no window. The window never takes the focus or
-// the pointer: the terminal keeps both.
+// the pointer: the terminal keeps both. Only one with the Copy button takes the pointer, never the
+// focus: it writes `in` in place of the `.` while the pointer is on it.
 
 /**
  * macOS: JavaScript for Automation drawing an AppKit panel. A file of code or text shows its
  * lines, coloured, numbered, the one the path names lit; any other file its Quick Look thumbnail
  * (a video's frame, an image, a document's first page), else its icon; a folder its icon and its
  * first entries. Under it, the name, the kind, size and age as the system words them (a language's
- * name, and its lines, for code), and where it is.
+ * name, and its lines, for code), and where it is; under a picture, a button that copies it.
  */
 export const MACOS = String.raw`
 ObjC.import('Cocoa')
@@ -166,9 +168,31 @@ function run () {
   const hint = read('QUICK_PEEK_HINT')
   if (hint) rows.push(label(hint, $.NSFont.systemFontOfSize(10), $.NSColor.tertiaryLabelColor, 1))
 
+  // Puts the picture on the pasteboard at its full size, not the thumbnail, as PNG, which every app
+  // pastes: a PNG's own bytes, any other format drawn again, turned the way its EXIF says.
+  const copy = () => {
+    let png = $.NSData.dataWithContentsOfFile(path)
+    if (png.isNil() || png.length < 4) return false
+    const isPng = ObjC.unwrap(png.subdataWithRange($.NSMakeRange(0, 4)).base64EncodedStringWithOptions(0)) === 'iVBORw=='
+    if (!isPng) {
+      const whole = $.NSImage.alloc.initWithData(png)
+      if (whole.isNil()) return false
+      const bitmap = $.NSBitmapImageRep.imageRepWithData(whole.TIFFRepresentation)
+      if (bitmap.isNil()) return false
+      png = bitmap.representationUsingTypeProperties(4, $({}))
+      if (png.isNil()) return false
+    }
+    const board = $.NSPasteboard.generalPasteboard
+    board.clearContents
+    return !!board.setDataForType(png, 'public.png')
+  }
+  const canCopy = read('QUICK_PEEK_COPY') === '1'
+  const buttonHeight = 26
+  const bar = canCopy ? buttonHeight + 10 : 0
+
   const spacing = 3
   const texts = rows.reduce((sum, row) => sum + row.frame.size.height, 0) + spacing * (rows.length - 1)
-  const outer = { width: inner + pad * 2, height: pad + height + 10 + texts + pad }
+  const outer = { width: inner + pad * 2, height: pad + bar + height + 10 + texts + pad }
   const top = area.origin.y + area.size.height
   const right = area.origin.x + area.size.width
   // Above the pointer and to its right; under it, or to its left, where there is no room: never
@@ -183,7 +207,7 @@ function run () {
   // Borderless and non-activating; over every app window, on every space, full-screen ones too.
   const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(x, y, outer.width, outer.height), 128, 2, false)
   panel.level = 25
-  panel.ignoresMouseEvents = true
+  panel.ignoresMouseEvents = !canCopy
   panel.hasShadow = true
   panel.opaque = false
   panel.backgroundColor = $.NSColor.clearColor
@@ -195,8 +219,37 @@ function run () {
   backdrop.wantsLayer = true
   backdrop.layer.cornerRadius = 10
   backdrop.layer.masksToBounds = true
-  // AppKit counts from the bottom: the lines first, the picture over them.
-  let at = pad
+  // AppKit counts from the bottom: the button first, the lines, the picture over them. The button is
+  // a box the loop below hits by hand: an NSButton needs a target, and JXA gives it none here.
+  const IDLE = $.NSColor.colorWithWhiteAlpha(1, 0.12)
+  const HOT = $.NSColor.colorWithWhiteAlpha(1, 0.28)
+  let button
+  if (canCopy) {
+    const text = $.NSTextField.labelWithString($('Copy'))
+    text.font = $.NSFont.systemFontOfSize(12)
+    text.textColor = $.NSColor.labelColor
+    // As wide as the widest label it takes: it does not grow under the pointer.
+    let widest = 0
+    let tall = 0
+    for (const word of ['Copied', 'Failed', 'Copy']) {
+      text.stringValue = word
+      const fit = text.sizeThatFits($.NSMakeSize(10000, 100))
+      widest = Math.max(widest, Math.ceil(fit.width))
+      tall = Math.max(tall, Math.ceil(fit.height))
+    }
+    const box = $.NSBox.alloc.initWithFrame($.NSMakeRect(pad, pad, widest + 20, buttonHeight))
+    box.boxType = 4
+    box.titlePosition = 0
+    box.borderWidth = 0
+    box.cornerRadius = 6
+    box.fillColor = IDLE
+    box.contentViewMargins = $.NSMakeSize(0, 0)
+    text.frame = $.NSMakeRect(10, Math.floor((buttonHeight - tall) / 2), widest, tall)
+    box.addSubview(text)
+    backdrop.addSubview(box)
+    button = { box, text, x: x + pad, y: y + pad, width: widest + 20, height: buttonHeight }
+  }
+  let at = pad + bar
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]
     row.frame = $.NSMakeRect(pad, at, inner, row.frame.size.height)
@@ -230,13 +283,45 @@ function run () {
     backdrop.addSubview(view)
   }
   panel.contentView = backdrop
-  if (read('QUICK_PEEK_DRY') === '1') { say('dry ' + Math.round(outer.width) + 'x' + Math.round(outer.height) + ' ' + rows.length + ' rows'); return }
+  if (read('QUICK_PEEK_DRY') === '1') { say('dry ' + Math.round(outer.width) + 'x' + Math.round(outer.height) + ' ' + rows.length + ' rows' + (canCopy ? ' copy' : '')); return }
   panel.orderFrontRegardless
   say('shown')
   // A pointer that leaves the terminal says nothing to it: the window also ends when another app
   // comes to the front, or the pointer goes rows away from the path.
   const app = $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier
   const end = Date.now() + (Number(read('QUICK_PEEK_LIFE')) || 60) * 1000
+  const within = (spot, box) => spot.x >= box.x && spot.x < box.x + box.width && spot.y >= box.y && spot.y < box.y + box.height
+  // With the button the pointer may go from the path to the window: it ends away from both.
+  const slack = 30
+  const reach = { x: Math.min(x, mouse.x) - slack, y: Math.min(y, mouse.y) - slack }
+  reach.width = Math.max(x + outer.width, mouse.x) + slack - reach.x
+  reach.height = Math.max(y + outer.height, mouse.y) + slack - reach.y
+  const whole = { x, y, width: outer.width, height: outer.height }
+  let isLit = false
+  let isPressed = false
+  let said = 0
+  while (canCopy && Date.now() < end) {
+    // Never finishLaunching: it makes this program the active app, and the terminal loses the focus.
+    const event = $.NSApplication.sharedApplication.nextEventMatchingMaskUntilDateInModeDequeue(0xFFFFFFFF, $.NSDate.dateWithTimeIntervalSinceNow(0.05), $.NSDefaultRunLoopMode, true)
+    const spot = $.NSEvent.mouseLocation
+    const isOver = within(spot, button)
+    if (isOver !== isLit) {
+      button.box.fillColor = isOver ? HOT : IDLE
+      isLit = isOver
+    }
+    // JXA bridges an event's type as a string: 1, the left button down; 2, up.
+    const type = event.isNil() ? 0 : Number(event.type)
+    if (type === 1) isPressed = isOver
+    else if (type === 2) {
+      if (isPressed && isOver) button.text.stringValue = copy() ? 'Copied' : 'Failed'
+      isPressed = false
+    } else if (type !== 0) $.NSApplication.sharedApplication.sendEvent(event)
+    if (!within(spot, reach) || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== app) return
+    if (Date.now() - said >= 100) {
+      said = Date.now()
+      say(within(spot, whole) ? 'in' : '.')
+    }
+  }
   while (Date.now() < end) {
     $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.1))
     if (Math.abs($.NSEvent.mouseLocation.y - mouse.y) > 120 || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== app) return
