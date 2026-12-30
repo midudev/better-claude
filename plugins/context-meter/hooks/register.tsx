@@ -8,7 +8,8 @@ const SYNC_MS = 2000
 const percent = atom({ plugin: 'context-meter', key: 'percent' } as const, null as Fill)
 
 // One count at a time: a check that comes while one runs leaves it be.
-let isCounting = false
+let revision = 0
+let counting: number | undefined
 let lastFill: Fill = null
 let timer: Timer | undefined
 
@@ -32,47 +33,83 @@ async function show ($: EngineInterface, next: Fill) {
  * until the next response. `canCount` false only takes a figure (the start, which counting would hold up).
  */
 async function sync ($: EngineInterface, context: SessionContextUsage, canCount: boolean) {
-  if (context.percent !== undefined) return show($, { value: context.percent, isEstimate: false })
-  if (lastFill?.isEstimate || !canCount || isCounting) return
+  if (context.percent !== undefined) {
+    revision++
+    counting = undefined
+    return show($, { value: context.percent, isEstimate: false })
+  }
+  if (lastFill?.isEstimate || !canCount || counting !== undefined) return
 
-  isCounting = true
+  const request = ++revision
+  counting = request
   try {
     const { breakdown } = (await $.session.usage({ breakdown: 'full' })).context
+    // A measurement or a change of conversation supersedes an unfinished count.
+    if (request !== revision) return
     await show($, breakdown ? { value: breakdown.percentage, isEstimate: true } : null)
   } finally {
-    isCounting = false
+    if (counting === request) counting = undefined
   }
+}
+
+async function begin ($: EngineInterface) {
+  const { context } = await $.session.usage()
+  if (context.percent === undefined) await update($, percent, () => null)
+  else await sync($, context, false)
+  // A resume or a rewind changes the fill without a measurement, so the meter reads the figure
+  // again (the plain call is free) and counts when the engine has none.
+  timer = $.clock.every(SYNC_MS, async () => {
+    const request = revision
+    const { context } = await $.session.usage()
+    if (request === revision) await sync($, context, true)
+  })
 }
 
 export const register: Register = (on, options) => {
   const warnAt = typeof options.warnAt === 'number' ? options.warnAt : 50
   const dangerAt = typeof options.dangerAt === 'number' ? options.dangerAt : 75
   const colorFor = (value: number) => (value >= dangerAt ? 'error' : value >= warnAt ? 'warning' : undefined)
-  isCounting = false
+  let interactive = true
+  revision++
+  counting = undefined
   lastFill = null
   timer?.cancel()
   timer = undefined
 
   on('session.start', async ($, e, next) => {
     timer?.cancel()
-    isCounting = false
+    timer = undefined
+    revision++
+    counting = undefined
     lastFill = null
-    await update($, percent, () => null)
-    await sync($, (await $.session.usage()).context, false)
-    // A resume or a rewind changes the fill without a measurement, so the meter reads the figure
-    // again (the plain call is free) and counts when the engine has none.
-    timer = $.clock.every(SYNC_MS, async () => { await sync($, (await $.session.usage()).context, true) })
+    interactive = e.isInteractive || e.surface != null
+    if (interactive) await begin($)
     return next(e)
   })
 
+  // A headless SDK session can acquire its first display later.
+  on('session.attach', async ($, e, next) => {
+    if (!interactive) {
+      interactive = true
+      await begin($)
+    }
+    return next(e)
+  })
+
+  // A /clear or a /resume goes on in this process with no session.start after it: the checks go
+  // on, and the new conversation, which holds no fill yet, is shown its own at the next one.
   on('session.end', ($, e, next) => {
+    revision++
+    counting = undefined
+    lastFill = null
+    if (e.reason === 'clear' || e.reason === 'resume') return next(e)
     timer?.cancel()
     timer = undefined
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    if (e.changed.includes('context')) await sync($, e.context, true)
+    if (interactive && e.changed.includes('context')) await sync($, e.context, true)
     return next(e)
   })
 

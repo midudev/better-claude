@@ -24,7 +24,7 @@ When a turn ends, Haiku (at low effort, so it is quick) reads your request, the 
 | WSL | Windows' voices, through `powershell.exe`; Linux's where that does not run |
 | Linux | `spd-say` (speech-dispatcher, with whatever module it is set up with: espeak-ng, RHVoice, Piper...), else `espeak-ng` or `espeak` |
 
-A new prompt cuts the narration short. It stays on in your next sessions until you switch it off. A session nobody is at (`claude -p`, as a script or a bot that runs Claude Code uses) is not narrated.
+A new prompt cuts the narration short. It stays on in your next sessions until you switch it off. A session nobody is at (`claude -p`, as a script or a bot that runs Claude Code uses) is not narrated; one in the Claude desktop app is.
 
 ```text
 /narrator         switch on or off
@@ -48,6 +48,19 @@ A new prompt cuts the narration short. It stays on in your next sessions until y
 - **Windows**: Settings → Time & language → Speech → Add voices.
 - **Linux**: `sudo apt install speech-dispatcher espeak-ng`; for natural voices, set speech-dispatcher up with RHVoice or Piper.
 
+### Edge's voices
+
+The neural voices Microsoft Edge reads pages aloud with (Dalia, Gonzalo, Aria...) are far more natural than most systems' own, free and with no key, but online. [edge-tts](https://github.com/rany2/edge-tts) says them, and its `edge-playback` can be the Speak command (see Settings), on macOS, Windows and Linux:
+
+1. Install it: `pipx install edge-tts`, 7.3.0 or later (an earlier one gets a 403 from the service). On macOS and Linux it plays through mpv: `brew install mpv`, `sudo apt install mpv`. On Windows it plays by itself.
+2. Set the Speak command to it, with the voice and the pace, `--text` last, so the narration follows it:
+
+   ```text
+   edge-playback --voice es-MX-DaliaNeural --rate=+30% --text
+   ```
+
+`edge-tts --list-voices` lists the voices. `edge-playback` reads neither the Voice nor the Speed setting, nor the narration's language: the voice in the command says every narration, so pick a multilingual one (`en-US-AvaMultilingualNeural`) if you narrate in several languages. When the service fails, Windows' own voice says the narration, and on macOS and Linux the engine's.
+
 ## Install
 
 ```text
@@ -64,7 +77,7 @@ In `/config`:
 - **Speed**: how fast it speaks, as a multiple of the voice's normal pace, from `0.5` to `2`: `1.3` by default, a little quicker; `1` is the voice's own. The engine's voice, the last resort, keeps its own pace.
 - **Read short answers as they are**: an answer up to this many characters (200 by default) is read out as it is, with no Haiku call to retell it. `0`: Haiku narrates every answer.
 - **Model that writes the narration**: `haiku` by default.
-- **Speak command**: a program of your own to say each narration with, in place of the system's voice, on macOS and Linux (WSL too). The shell runs it with the narration as its last argument, so `my-tts --voice Mónica` runs `my-tts --voice Mónica "<narration>"`; it can also read `NARRATOR_TEXT` and `NARRATOR_LANG`, the narration and its language. It waits its turn in the line like any voice, and a new prompt ends it. The Voice and Speed settings are the program's to read (`NARRATOR_VOICE`, `NARRATOR_SPEED`). If it fails, the engine's own voice says the narration. On Windows it is left aside. Empty: the system's voice.
+- **Speak command**: a program of your own to say each narration with, in place of the system's voice, on macOS, Windows and Linux (WSL too). The system shell runs it with the narration as its last argument, so `my-tts --voice Mónica` runs `my-tts --voice Mónica "<narration>"`; it can also read `NARRATOR_TEXT` and `NARRATOR_LANG`, the narration and its language. Windows interprets the command as PowerShell (as if it had a leading `&`), so quote a program path that contains spaces: `"C:\Program Files\My TTS\speak.exe" --voice Mónica`. There, straight double quotes in the final argument become typographic quotes so Windows PowerShell 5.1 keeps the narration together; `.cmd`/`.bat` scripts and `cmd.exe` read it from `NARRATOR_TEXT` only, because placing arbitrary text on a batch command line is unsafe. It waits its turn in the line like any voice, and a new prompt ends it. The Voice and Speed settings are the program's to read (`NARRATOR_VOICE`, `NARRATOR_SPEED`). If it fails, Windows uses its system voice; macOS and Linux use the engine's own voice. Empty: the system's voice.
 
 ## Several windows
 

@@ -1,6 +1,6 @@
 {
   "name": "use-haiku",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Start a prompt with _ and that turn runs on Haiku, shown as you type, while it runs and under the answer.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",

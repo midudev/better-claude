@@ -1,6 +1,8 @@
 # Kept out of the deploy: config, local skills and font sources
 wrangler.jsonc
 .wrangler
+cloudflare.config.ts
+.cloudflare
 .claude
 fonts/src
 fonts/subset.py

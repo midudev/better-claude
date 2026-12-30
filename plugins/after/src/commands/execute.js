@@ -32,7 +32,10 @@ export async function executeCommand ({ queue, command, args, resolver = null, t
   const run = async () => {
     // Operations are id-based, so they still apply if the queue moved while the model thought
     const resolution = await resolveSmart({ command: intent.command, text: intent.text, items: snapshot.items, started, resolver })
-    return queue.commit((state, now) => applyOps(state, resolution.ops, { now, via: resolution.via, note: resolution.note }))
+    return queue.commit((state, now) => {
+      if (state.sessionId !== snapshot.sessionId) throw new Error('The session changed while resolving the command')
+      return applyOps(state, resolution.ops, { now, via: resolution.via, note: resolution.note })
+    })
   }
   return resolver && isSmartCandidate(intent.text, snapshot.items, started) ? track(run) : run()
 }

@@ -3,6 +3,8 @@
 // The window draws the tokens with a palette of its own; the terminal's card draws the lines with
 // the engine's own highlighter.
 
+import { nameOf } from './paths'
+
 /** A token's kind, the colour it takes: keyword or tag, string, number, comment, type, attribute or key, function; plain. */
 export type Kind = 'k' | 's' | 'n' | 'c' | 't' | 'a' | 'f' | ''
 export type Token = [Kind, string]
@@ -98,12 +100,13 @@ const BY_NAME: Record<string, Language> = {
 
 /** The language of the file at `path`, by its name or extension; none for what is no code nor text (an SVG is a picture). */
 export function languageOf (path: string): Language | undefined {
-  const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
-  if (BY_NAME[name]) return BY_NAME[name]
+  const name = nameOf(path).toLowerCase()
+  if (Object.hasOwn(BY_NAME, name)) return BY_NAME[name]
   if (name.startsWith('.env')) return BY_EXTENSION.env
   if (name.startsWith('dockerfile.') || name.endsWith('.dockerfile')) return BY_NAME.dockerfile
   const dot = name.lastIndexOf('.')
-  return dot > 0 ? BY_EXTENSION[name.slice(dot + 1)] : undefined
+  const extension = name.slice(dot + 1)
+  return dot > 0 && Object.hasOwn(BY_EXTENSION, extension) ? BY_EXTENSION[extension] : undefined
 }
 
 /** `source` cut into lines of tokens, in `grammar`'s kinds; the plain text between them a token too. */
@@ -131,20 +134,31 @@ export function tokenize (source: string, grammar: Grammar): Token[][] {
   return lines
 }
 
-/**
- * The `rows` lines a preview shows of `text`: the first ones, or from a few before `line` when it
- * names one in the file, that one marked. Tabs are spaces, the indent they all share is cut, a
- * long line is cut. None for a file with no text, or with what text never holds (a NUL).
- */
-export function excerptOf (text: string, language: Language, line: number | undefined, rows: number): Excerpt | undefined {
+// A reply can name many lines of a file. Count once and keep a sparse index for that reply.
+const STRIDE = 256
+export function indexText (text: string) {
   if (text.trim() === '' || text.includes('\u0000') || (text.slice(0, 4096).match(/�/g)?.length ?? 0) > 8) return undefined
-  const all = text.split(/\r?\n/)
-  if (all.length > 1 && all.at(-1) === '') all.pop()
-  const mark = line !== undefined && line >= 1 && line <= all.length ? line : 0
-  const first = mark > 0 ? Math.max(1, Math.min(mark - Math.min(CONTEXT, Math.floor(rows / 3)), all.length - rows + 1)) : 1
-  const shown = all.slice(first - 1, first - 1 + rows).map(row => row.replaceAll('\t', TAB).trimEnd())
+  const offsets = [0]
+  let count = 0
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
+    if (++count % STRIDE === 0) offsets.push(i + 1)
+  }
+  if (!text.endsWith('\n')) count++
+  return { text, count, offsets }
+}
+
+/** The lines around the one named, with tabs expanded and shared indent cut. */
+export function excerptOf (file: ReturnType<typeof indexText>, language: Language, line: number | undefined, rows: number): Excerpt | undefined {
+  if (!file) return undefined
+  const { text, count, offsets } = file
+  const mark = line !== undefined && line >= 1 && line <= count ? line : 0
+  const first = mark > 0 ? Math.max(1, Math.min(mark - Math.min(CONTEXT, Math.floor(rows / 3)), count - rows + 1)) : 1
+  const block = Math.floor((first - 1) / STRIDE)
+  let start = offsets[block]!
+  for (let i = block * STRIDE + 1; i < first; i++) start = text.indexOf('\n', start) + 1
+  const shown = text.slice(start).split(/\r?\n/, Math.min(rows, count - first + 1)).map(row => row.replaceAll('\t', TAB).trimEnd())
   while (shown.length > 1 && shown.at(-1) === '' && first + shown.length - 1 !== mark) shown.pop()
   const indent = Math.min(...shown.filter(row => row !== '').map(row => row.length - row.trimStart().length))
   const source = shown.map(row => row.slice(indent).slice(0, LINE_CHARS)).join('\n')
-  return { language: language.name, count: all.length, first, mark, source, lines: tokenize(source, language.grammar) }
+  return { language: language.name, count, first, mark, source, lines: tokenize(source, language.grammar) }
 }

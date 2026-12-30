@@ -7,6 +7,7 @@ const SURFACES = ['terminal', 'desktop'] as const
 const USAGE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: true,
   maxRows: 10,
   bodyColumns: 100,
@@ -36,7 +37,7 @@ function world (on: On) {
   const commands: string[] = []
   const listed: { name: string; description: string; source: 'user' | 'plugin'; isFullscreen: boolean }[] = []
   const panes: unknown[] = []
-  const model: { answer: Answer; calls: number } = { answer: { isAnswered: false, reason: 'empty-reply' }, calls: 0 }
+  const model: { answer: Answer; calls: number; pending?: Promise<void> } = { answer: { isAnswered: false, reason: 'empty-reply' }, calls: 0 }
 
   const session = { id: 's1' }
   on('session.id', () => ({ value: session.id }))
@@ -75,14 +76,15 @@ function world (on: On) {
     panes.push(e)
     return { value: { isPlaced: true } }
   })
-  on('ui.focus', () => ({}))
+  on('ui.focus', { plugin: 'after' }, () => ({}))
   // What the engine draws where the mod draws nothing
   on('ui.render', ($, e) => {
     const { Box } = $.ui.resolve(e)
     return <Box key="engine" />
   })
-  on('model.complete', () => {
+  on('model.complete', async () => {
     model.calls++
+    if (model.pending) await model.pending
     return { value: { ...model.answer, usage: USAGE } }
   })
 
@@ -150,6 +152,54 @@ test('/clear keeps the queue for the new conversation', async ($, on) => {
   await after($, 'bump the version')
   expect(w.queued()).toEqual(['write the docs', 'bump the version'])
   expect(w.store['queue:s1']).toBeUndefined()
+})
+
+test('a /resume just after /clear keeps the resumed queue intact', async ($, on) => {
+  const w = world(on)
+  await after($, 'pause')
+  await after($, 'first project')
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  w.session.id = 's2'
+  await $.session.end({ reason: 'resume', sessionId: 's2', resume: { id: 's2' } })
+  w.session.id = 's3'
+  w.store['queue:s3'] = { items: [{ id: 1, text: 'resumed project' }], paused: true }
+  await after($, 'list')
+  expect(w.queued()).toEqual(['resumed project'])
+  expect(w.prompts).toHaveLength(0)
+})
+
+test('the previous conversation’s model cannot hold a new queue or change its items', async ($, on) => {
+  const w = world(on)
+  await turnStart($)
+  await after($, 'update the README')
+  let release = () => {}
+  w.model.pending = new Promise(resolve => { release = () => resolve() })
+  w.model.answer = { isAnswered: true, text: '{"ops":[{"op":"remove","target":1}]}' }
+  const old = after($, 'quita lo del readme')
+  await w.clock.settle()
+  expect(w.model.calls).toBe(1)
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  w.session.id = 's2'
+  await after($, 'write the docs')
+  await w.clock.settle()
+  const sent = w.prompts.map(prompt => prompt.text)
+  release()
+  await old
+  await w.clock.settle()
+  expect(sent).toEqual(['write the docs'])
+  expect(w.prompts).toHaveLength(1)
+})
+
+test('a background agent finishing does not start work queued behind a main turn', async ($, on) => {
+  const w = world(on)
+  await turnStart($)
+  await after($, 'write the docs')
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer', agentId: 'agent' })
+  await w.clock.settle()
+  expect(w.prompts).toHaveLength(0)
+  await turnEnd($)
+  await w.clock.settle()
+  expect(w.prompts.map(prompt => prompt.text)).toEqual(['write the docs'])
 })
 
 test('queues while Claude works and starts the task when the turn ends', async ($, on) => {
@@ -372,4 +422,13 @@ test('the pane edits the queue on every surface that takes input', async ($, on)
     expect(w.queued()).toEqual(['second, rewritten', 'third'])
     await ui.unmount()
   }
+})
+
+test('startup prunes expired empty queues across batches but keeps pending work and recent cards', async ($, on) => {
+  const w = world(on)
+  for (let i = 0; i < 19; i++) w.store[`queue:old-${i}`] = { items: [], updatedAt: -8 * 86400000 }
+  w.store['queue:pending'] = { items: [{ text: 'keep' }], updatedAt: -8 * 86400000 }
+  w.store['card:rs-1'] = { title: 'Recent' }
+  await startSession($)
+  expect(Object.keys(w.store).sort()).toEqual(['card:rs-1', 'queue:pending', 'queue:s1'])
 })

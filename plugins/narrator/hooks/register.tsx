@@ -49,14 +49,15 @@ const PREVIEW = 'Hello! This is a voice preview for Narrator.'
 // The tool inputs that say best what a call did, in order of preference.
 const DETAILS = ['description', 'file_path', 'notebook_path', 'path', 'pattern', 'url', 'query', 'skill', 'command', 'prompt']
 const LANGUAGE_CODE = /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i
-const DISPLAY_NAMES = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' })
+let displayNames: Intl.DisplayNames | undefined
 // What /recap prints when it wrote no recap: nothing to say out loud.
 const NO_RECAP = /^(Nothing to recap yet\b|Recap cancelled\.|Couldn't generate a recap\.|\/recap only runs\b|API Error:)/
 
 /** The English name of a language code, or undefined where the runtime's language data does not know it. */
 function languageName (code: string) {
   try {
-    return DISPLAY_NAMES.of(code)
+    displayNames ??= new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' })
+    return displayNames.of(code)
   } catch {
     return undefined
   }
@@ -83,7 +84,7 @@ Rules:
 
 Reply in exactly this form: the first line holds only the ISO 639-1 code of the language you speak (es, en, pt, fr...), and the narration starts on the second line.`
 
-const enabled = atom({ plugin: 'narrator', key: 'isEnabled' } as const, false)
+const enabled = atom({ plugin: 'narrator', key: 'isEnabled' } as const, null)
 const speech = atom({ plugin: 'narrator', key: 'speech' } as const, null)
 const sweepStep = atom({ plugin: 'narrator', key: 'sweepStep' } as const, 0)
 
@@ -109,6 +110,8 @@ let lastSaid: { text: string; language: string } | undefined
 let lastAnswer: { answer: string; request: string } | undefined
 // The sweep across the switch, running while it speaks.
 let sweep: Timer | undefined
+// Whether it is on. A /clear or a /resume goes on in this process, and the new conversation holds
+// none of the last one's values: this one stands until it does.
 let isNarratorEnabled = false
 let lastCellsText = ''
 let lastCells: string[] = []
@@ -128,8 +131,11 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 /** One tool call as a line the narrator reads: its tool, then the input that says most. */
 function describe (e: object) {
   const input = e as Record<string, unknown>
-  const detail = DETAILS.map(key => input[key]).find(value => typeof value === 'string' && value.trim() !== '')
-  return detail === undefined ? String(input.tool) : `${String(input.tool)}: ${cut(String(detail).replace(/\s+/g, ' '), 200)}`
+  for (const key of DETAILS) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) return `${String(input.tool)}: ${cut(value.replace(/\s+/g, ' '), 200)}`
+  }
+  return String(input.tool)
 }
 
 /** What the narrator is told about the turn, and Claude's closing question, which is read after it as it is. */
@@ -152,6 +158,16 @@ function platformOf ($: EngineInterface) {
   })()
   return platform
 }
+
+// Native Windows resolves system tools from SystemRoot, independently of the project directory.
+async function system32 ($: EngineInterface, program: string) {
+  const configured = await $.env.get('SystemRoot')
+  const root = configured && /^[a-z]:[\\/]/i.test(configured) ? configured.replace(/[\\/]+$/, '') : 'C:\\Windows'
+  return `${root}\\System32\\${program}`
+}
+
+const powershellOf = async ($: EngineInterface, script: string) =>
+  powershell(script, await system32($, 'WindowsPowerShell\\v1.0\\powershell.exe'))
 
 /** Whether the session runs under WSL: Linux, on a Windows desktop whose voices are better. */
 function wslOf ($: EngineInterface) {
@@ -201,20 +217,21 @@ const inLine = (command: Command): Command => ({ ...command, argv: ['sh', '-c', 
 async function speakersFor ($: EngineInterface, text: string, language: string, voice: string, ticket: string): Promise<Command[]> {
   const env = { NARRATOR_TEXT: text, NARRATOR_LANG: language, NARRATOR_VOICE: voice, NARRATOR_SPEED: String(settings.speed), NARRATOR_TICKET: ticket }
   const system = await platformOf($)
-  // A speak command of the person's own, run by the shell with the narration as its last argument.
+  // A speak command of the person's own, run by the system shell with the narration last. On
+  // Windows the PowerShell speaker runs it after taking Windows' shared line and falls back itself.
   if (settings.command && system !== 'windows') {
     const argv = ['sh', '-c', LINUX, 'narrator', 'sh', '-c', `exec ${settings.command} "$1"`, 'narrator-command', text]
     return [inLine({ argv, env: { ...env, NARRATOR_SPEAKER: settings.command }, program: settings.command })]
   }
   if (system === 'macos') return [inLine({ argv: ['osascript', '-l', 'JavaScript', '-e', MACOS], env, program: 'osascript' })]
-  if (system === 'windows') return [{ argv: powershell(WINDOWS), env, program: 'powershell' }]
+  if (system === 'windows') return [{ argv: await powershellOf($, WINDOWS), env: { ...env, NARRATOR_SPEAKER: settings.command }, program: 'powershell' }]
   if (system !== 'linux') return []
 
   const speakers: Command[] = []
   if (await wslOf($)) {
     const inherited = await $.env.get('WSLENV')
     const crossing = [inherited, 'NARRATOR_TEXT', 'NARRATOR_LANG', 'NARRATOR_VOICE', 'NARRATOR_SPEED', 'NARRATOR_TICKET'].filter(Boolean).join(':')
-    speakers.push({ argv: powershell(WINDOWS, 'powershell.exe'), env: { ...env, WSLENV: crossing }, program: 'powershell.exe' })
+    speakers.push({ argv: powershell('$env:NARRATOR_SPEAKER = $null\n' + WINDOWS, 'powershell.exe'), env: { ...env, WSLENV: crossing }, program: 'powershell.exe' })
   }
   const { tool, languages, names } = await linuxSpeechOf($)
   // A language the synthesizer has no voice for is read by its English voice.
@@ -225,7 +242,7 @@ async function speakersFor ($: EngineInterface, text: string, language: string, 
     const options = [...(lang ? ['-l', lang] : []), ...(voice ? ['-y', voice] : []), ...(isPaced ? ['-r', String(dispatcherRate(settings.speed))] : [])]
     // speech-dispatcher speaks a voice it does not have with its default one, and says nothing.
     const isFallback = voice !== '' && names.size > 0 && !names.has(voice.toLowerCase())
-    speakers.push(inLine({ argv: ['sh', '-c', LINUX, 'narrator', 'spd-say', '-w', ...options, '--', text], env: { ...env, NARRATOR_STOP: 'spd-say -S' }, program: 'spd-say', isFallback }))
+    speakers.push(inLine({ argv: ['sh', '-c', LINUX, 'narrator', 'spd-say', '-w', ...options, '--', text], env, program: 'spd-say', isFallback }))
   } else if (tool) {
     const selectedVoice = voice || lang
     const options = [...(selectedVoice ? ['-v', selectedVoice] : []), ...(isPaced ? ['-s', String(espeakWords(settings.speed))] : [])]
@@ -259,7 +276,7 @@ async function listVoices ($: EngineInterface) {
     return voices.length ? `Installed voices:\n${voices.join('\n')}` : 'Narrator: no installed voices found.'
   }
   if (system === 'windows') {
-    const output = await commandOutput($, powershell(WINDOWS_VOICES))
+    const output = await commandOutput($, await powershellOf($, WINDOWS_VOICES))
     const voices = formatNamedVoices(output)
     return voices.length ? `Installed voices:\n${voices.join('\n')}` : 'Narrator: no installed voices found.'
   }
@@ -331,6 +348,11 @@ async function play ($: EngineInterface, narration: Narration, command: Command)
   let failure = ''
   try {
     for await (const { text } of $.process.spawn(command)) {
+      // Heartbeats keep the pipe alive. They carry no changes to voice or queue position.
+      if ((text === '.\n' || text === '.\r\n') && (!said || said.endsWith('\n'))) {
+        if (!narration.isActive) break
+        continue
+      }
       said = (said + text.replace(/^\.\r?$/gm, '')).slice(-4000)
       if (!narration.isActive) break
       await follow($, narration, said)
@@ -343,20 +365,30 @@ async function play ($: EngineInterface, narration: Narration, command: Command)
       await showSpeech($)
     }
   }
-  const voice = /^voice (.+?)\r?$/m.exec(said)?.[1]
+  // A custom Windows command can fail after naming itself, then the system synthesizer names the
+  // voice it falls back to. The last voice line is therefore the one that actually finished.
+  const voice = [...said.matchAll(/^voice (.+?)\r?$/gm)].at(-1)?.[1]
+  const fallback = [...said.matchAll(/^fallback (.+?)\r?$/gm)].at(-1)?.[1]
   // Behind others for too long: the line dropped it, and nothing else should say it now.
   if (/^skipped\r?$/m.test(said)) {
     $.ui.log('narrator: not said, the line of narrations from other sessions was too long', { to: 'debug' })
     return { voice: '', isFallback: false, isSkipped: true }
   }
   failure ||= /^error.*$/m.exec(said)?.[0] ?? (voice ? '' : `${command.program} said nothing`)
-  // Under WSL the Windows side outlives its end of the pipe: end it by its id.
+  // End the whole Windows process tree: under WSL its side outlives the pipe, and a native custom
+  // speak command is a child of PowerShell which would otherwise outlive its supervisor.
   const pid = /^pid (\d+)/m.exec(said)?.[1]
-  if (!narration.isActive && pid && command.program === 'powershell.exe') {
-    await $.process.run(['taskkill.exe', '/PID', pid, '/T', '/F']).catch(() => undefined)
+  if (!narration.isActive && pid && (command.program === 'powershell' || command.program === 'powershell.exe')) {
+    const taskkill = command.program === 'powershell' ? await system32($, 'taskkill.exe') : 'taskkill.exe'
+    await $.process.run([taskkill, '/PID', pid, '/T', '/F']).catch(() => undefined)
   }
   if (!narration.isActive) return undefined
-  $.ui.log(failure ? `narrator: ${command.program}: ${failure}` : `narrator: spoke with ${voice}`, { to: 'debug' })
+  const report = failure
+    ? `narrator: ${command.program}: ${failure}`
+    : fallback
+      ? `narrator: ${fallback} failed; spoke with ${voice}`
+      : `narrator: spoke with ${voice}`
+  $.ui.log(report, { to: 'debug' })
   return failure === '' ? { voice: voice!, isFallback: command.isFallback === true || /^no voice /m.test(said) } : undefined
 }
 
@@ -365,13 +397,21 @@ async function speak ($: EngineInterface, narration: Narration, text: string, la
   // Every window shares one line, so two sessions that finish together are said one after the other.
   const ticket = String(await $.clock.now()).padStart(13, '0')
   for (const command of await speakersFor($, text, language, voice, ticket)) {
+    if (!narration.isActive) return undefined
     const spoke = await play($, narration, command)
     if (spoke || !narration.isActive) return spoke
   }
+  if (!narration.isActive) return undefined
+  narration.isSpeaking = true
+  narration.waiting = 0
   try {
-    await $.audio.speak(text, voice ? { voice } : undefined)
+    await showSpeech($)
+    if (!narration.isActive) return undefined
+    const options = { voice: voice || undefined, signal: narration.abort.signal }
+    await $.audio.speak(text, options)
     return { voice: voice || "Claude Code's own voice", isFallback: false }
   } catch (error) {
+    if (narration.abort.signal.aborted) return undefined
     $.ui.log(`narrator: ${message(error)}`, { to: 'debug' })
     if (hasWarned) return undefined
     hasWarned = true
@@ -380,6 +420,9 @@ async function speak ($: EngineInterface, narration: Narration, text: string, la
       ? 'Narrator: no voice to speak with. Install speech-dispatcher (spd-say) or espeak-ng.'
       : `Narrator: no voice to speak with (${message(error)}).`)
     return undefined
+  } finally {
+    narration.isSpeaking = false
+    await showSpeech($)
   }
 }
 
@@ -422,9 +465,11 @@ async function narrate ($: EngineInterface, answer: string) {
     // is known (macOS tells it from the text). With a language set, only when its words or the request
     // tell it is in that language: any other, the model says in it.
     const direct = plain(answer)
-    const ownLanguage = guessLanguage(answer) || guessLanguage(`${request}\n${answer}`)
+    const answerLanguage = guessLanguage(answer)
+    const ownLanguage = answerLanguage || guessLanguage(`${request}\n${answer}`)
     const directLanguage = ownLanguage || spokenLanguage
     const isReadable = settings.language ? ownLanguage === settings.language : directLanguage !== '' || (await platformOf($)) === 'macos'
+    if (!narration.isActive) return
     if (direct !== '' && direct.length <= settings.shortAnswer && isReadable) {
       spokenLanguage = directLanguage
       lastSaid = { text: direct, language: directLanguage }
@@ -438,7 +483,6 @@ async function narrate ($: EngineInterface, answer: string) {
     // Claude's closing question is said as Claude wrote it, after the narration: the model, asked to
     // pass it on, sometimes reports it ("I ask whether to do it") or drops it. Only when the answer is in
     // the language to speak: a question in another one is left to the model to ask in it.
-    const answerLanguage = guessLanguage(answer)
     const question = asked !== '' && answerLanguage !== '' && answerLanguage !== asked ? '' : finalQuestion(answer)
     const reply = await $.model.complete(
       // A short summary: no deep thinking, so it is said right after the turn.
@@ -509,7 +553,7 @@ function press ($: EngineInterface) {
 /** Switches the narrator on or off (no `value`: the other way), and keeps it for the next sessions. */
 async function setEnabled ($: EngineInterface, value?: boolean) {
   let isEnabled = false
-  await update($, enabled, now => (isEnabled = value ?? !now))
+  await update($, enabled, now => (isEnabled = value ?? !(now ?? isNarratorEnabled)))
   isNarratorEnabled = isEnabled
   if (!isEnabled) silence()
   await $.store.set('enabled', isEnabled)
@@ -569,6 +613,12 @@ function roomOf (e: { surface: string; viewport?: RenderViewport }) {
   return e.viewport.columns - FOOTER_PADDING - FOOTER_GAP - MODE_LABEL - (hintWidth > 0 ? 1 + hintWidth : 0)
 }
 
+/**
+ * Whether the desktop app draws the session. It starts its sessions as not interactive, as
+ * `claude -p` does, yet someone is at them; a plain `-p` run draws nowhere.
+ */
+const isInDesktopApp = async ($: EngineInterface) => (await $.session.surfaces()).includes('desktop')
+
 export const register: Register = (on, options) => {
   // Whether someone is at the session. Until session.start says otherwise (a mod loaded in the middle
   // of a session does not see it), someone is.
@@ -585,6 +635,14 @@ export const register: Register = (on, options) => {
     language: languageOf(options.language),
     command: String(options.command ?? '').trim()
   }
+
+  // The switch has just four variants. Measure their labels once, including the language.
+  const tag = settings.language ? `${SEPARATOR}${settings.language.toUpperCase()}` : ''
+  const variants = [SWITCH_ON, SWITCH_OFF, SWITCH_SKIP, SWITCH_STOP].map(({ icon, words, color }) => {
+    const names = [...words.map(word => `${icon} ${word}${tag}`), `${icon} ${words.at(-1)}`]
+    return { icon, color, labels: names.map(text => ({ text, width: widthOf(text) })) }
+  })
+  const [onLabel, offLabel, skipLabel, stopLabel] = variants
 
   on('session.start', async ($, e, next) => {
     // A session nobody is at (`claude -p`: a script, a bot that runs Claude Code) is not narrated.
@@ -605,6 +663,12 @@ export const register: Register = (on, options) => {
 
   on('session.end', ($, e, next) => {
     silence()
+    // /clear and /resume reuse this module. Only the switch belongs to the window.
+    request = ''
+    actions = []
+    spokenLanguage = ''
+    lastAnswer = undefined
+    lastSaid = undefined
     return next(e)
   })
 
@@ -648,25 +712,33 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    const turnActions = actions
     const result = await next(e)
-    if (isInteractive && isNarratorEnabled && e.agentId === undefined && actions.length < MAX_ACTIONS) {
-      actions.push(describe(e) + (result.deny !== undefined ? ' (denied)' : result.isError ? ' (failed)' : ''))
+    if (isNarratorEnabled && e.agentId === undefined && turnActions.length < MAX_ACTIONS && (isInteractive || await isInDesktopApp($))) {
+      turnActions.push(describe(e) + (result.deny !== undefined ? ' (denied)' : result.isError ? ' (failed)' : ''))
     }
     return result
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
+    const turnActions = actions
+    // Asked before the turn ends: a prompt sent while waiting for it would not silence this narration.
+    const isAttended = isInteractive || await isInDesktopApp($)
     const result = await next(e)
     // Kept on or off, so `/narrator read` can read it whenever it is asked.
-    if (e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) lastAnswer = { answer: e.answer, request }
-    if (isInteractive && isNarratorEnabled && e.agentId === undefined && e.reason === 'answer' && e.answer.trim()) void narrate($, e.answer)
+    if (actions === turnActions && e.agentId === undefined && !e.isAborted && e.reason === 'answer' && e.answer.trim()) {
+      lastAnswer = { answer: e.answer, request }
+      if (isAttended && isNarratorEnabled) void narrate($, e.answer)
+    }
     return result
   })
 
   on('command.run', { command: 'recap' }, async ($, e, next) => {
     silence()
+    const turnActions = actions
+    const isAttended = isInteractive || await isInDesktopApp($)
     const result = await next(e)
-    if (isInteractive && isNarratorEnabled && result.text?.trim() && !NO_RECAP.test(result.text)) {
+    if (actions === turnActions && isAttended && isNarratorEnabled && result.text?.trim() && !NO_RECAP.test(result.text)) {
       actions = []
       void narrate($, result.text)
     }
@@ -679,19 +751,16 @@ export const register: Register = (on, options) => {
   // Where the row is short it gives up "on" or "off", then the language, then "narrator" (or
   // "narrating"): its sign and color still tell.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
-    const [isEnabled, speaking] = await Promise.all([read($, enabled), read($, speech)])
+    const [stored, speaking, beneath] = await Promise.all([read($, enabled), read($, speech), next(e)])
+    const isEnabled = stored ?? isNarratorEnabled
     const step = speaking ? await read($, sweepStep) : 0
-    // Beneath: the engine's mode labels, or another plugin's drawing there.
-    const beneath = await next(e)
     const hasBeneath = e.props.modes.length > 0 || !isBlank(beneath)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const { icon, words, color } = speaking ? (speaking.waiting > 0 ? SWITCH_SKIP : SWITCH_STOP) : isEnabled ? SWITCH_ON : SWITCH_OFF
+    const { icon, labels, color } = (speaking ? (speaking.waiting > 0 ? skipLabel : stopLabel) : isEnabled ? onLabel : offLabel)!
     const room = roomOf(e) -
       (hasBeneath ? widthOfNode(beneath, e.props.modes) + SEPARATOR.length : 0) -
       (holdsPlugin(beneath) ? 0 : AROUND)
-    const tag = settings.language ? `${SEPARATOR}${settings.language.toUpperCase()}` : ''
-    const labels = [...words.map(word => `${icon} ${word}${tag}`), `${icon} ${words.at(-1)}`]
-    const label = labels.find(text => widthOf(text) <= room) ?? icon
+    const label = labels.find(option => option.width <= room)?.text ?? icon
     const [before, under, after] = speaking ? sweptAt(label, step) : [label, '', '']
 
     return (

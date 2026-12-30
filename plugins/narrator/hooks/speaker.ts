@@ -143,6 +143,70 @@ function Pick($voices) {
 
 $script:isSpeaking = $false
 
+# A person's own speaker. A child PowerShell runs it after taking the shared Windows line. Native
+# programs get the narration as their last argument, read from the environment without putting its
+# contents in code. Straight double quotes become typographic ones because Windows PowerShell 5.1
+# cannot preserve embedded quotes for native arguments. Batch files and cmd.exe only get
+# NARRATOR_TEXT: cmd.exe reparses quotes and
+# metacharacters in arguments, so no arbitrary narration is ever placed on its command line. The
+# command's output is hidden so it cannot be mistaken for this script's voice protocol. While it
+# runs this parent keeps ticking, so its reader can end the whole process tree at once. A failure
+# leaves the system synthesizer below to speak instead.
+function Speak-Command {
+  $speaker = "$env:NARRATOR_SPEAKER"
+  if (-not $speaker) { return $false }
+  $parseErrors = $null
+  $tokens = [Management.Automation.PSParser]::Tokenize('& ' + $speaker, [ref]$parseErrors)
+  $program = @($tokens | Where-Object { $_.Type -eq 'Command' -or $_.Type -eq 'String' } | Select-Object -First 1)[0].Content
+  if (-not $program) { return $false }
+  # PowerShell accepts extensionless commands, including names that resolve to a .cmd or .bat on
+  # PATH. Inspect the resolved executable so those commands never receive arbitrary text as an
+  # argument through cmd.exe either.
+  $resolved = Get-Command -Name $program -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+  $resolvedProgram = if ($resolved -and $resolved.Path) { $resolved.Path } else { $program }
+  $leaf = [IO.Path]::GetFileName($resolvedProgram).ToLowerInvariant()
+  $isBatch = [IO.Path]::GetExtension($leaf) -in @('.cmd', '.bat') -or $leaf -in @('cmd', 'cmd.exe')
+  $textArgument = if ($isBatch) { '' } else {
+    $env:NARRATOR_ARGUMENT = $text.Replace([char]34, [char]0x201D)
+    ' $env:NARRATOR_ARGUMENT'
+  }
+  $expression = '$global:LASTEXITCODE = $null; try { & ' + $speaker + $textArgument + '; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } catch { exit 1 }'
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($expression))
+  $process = $null
+  $watchdog = $null
+  $worked = $false
+  try {
+    $hostPath = (Get-Process -Id $PID).Path
+    $process = Start-Process -FilePath $hostPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -WindowStyle Hidden -PassThru
+    # If this supervisor is killed before its finally block runs, a separate watchdog still ends
+    # the speak command's whole tree instead of leaving it talking over the next narration.
+    $parentPid = $PID
+    $childPid = $process.Id
+    $watchExpression = 'while (Get-Process -Id ' + $parentPid + ' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 100 }; & "$env:SystemRoot\System32\taskkill.exe" /PID ' + $childPid + ' /T /F *> $null'
+    $watchEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($watchExpression))
+    $watchdog = Start-Process -FilePath $hostPath -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $watchEncoded) -WindowStyle Hidden -PassThru
+    Say "voice $speaker"
+    while (-not $process.HasExited) {
+      Start-Sleep -Milliseconds 100
+      $process.Refresh()
+      if (-not $process.HasExited) { Tick }
+    }
+    $worked = $process.ExitCode -eq 0
+  } catch {}
+  finally {
+    if ($watchdog) {
+      try { if (-not $watchdog.HasExited) { $watchdog.Kill() } } catch {}
+      $watchdog.Dispose()
+    }
+    if ($process -and -not $process.HasExited) {
+      & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F *> $null
+    }
+    if ($process) { $process.Dispose() }
+  }
+  if (-not $worked) { Say "fallback $speaker" }
+  return $worked
+}
+
 function Speak-OneCore {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]
@@ -252,11 +316,13 @@ function Tick {
 
 if (-not (Enter-Line)) { Say 'skipped'; exit 0 }
 try {
-  try {
-    Speak-OneCore
-  } catch {
-    if ($script:isSpeaking) { exit 0 }
-    try { Speak-Sapi } catch { if (-not $script:isSpeaking) { Say "error: $($_.Exception.Message)" } }
+  if (-not (Speak-Command)) {
+    try {
+      Speak-OneCore
+    } catch {
+      if ($script:isSpeaking) { exit 0 }
+      try { Speak-Sapi } catch { if (-not $script:isSpeaking) { Say "error: $($_.Exception.Message)" } }
+    }
   }
 } finally {
   Exit-Line
@@ -284,16 +350,17 @@ $voices | Sort-Object Language, Name -Unique | ForEach-Object { $_.Name + [char]
 /**
  * Linux: runs the synthesizer given as its arguments (spd-say, which speaks with whatever voice
  * speech-dispatcher is set up with, or espeak-ng), writing a `.` while it runs. Ended, or once
- * nobody reads, it ends the synthesizer and runs NARRATOR_STOP, which silences speech-dispatcher.
+ * nobody reads, it ends the synthesizer and stops speech-dispatcher when that was the speaker.
  * It also runs a speak command of the person's own, on macOS too: NARRATOR_SPEAKER then names it.
  */
 export const LINUX = String.raw`
 "$@" &
 pid=$!
+program=$1
 stop () {
   pkill -TERM -P "$pid" 2>/dev/null
   kill "$pid" 2>/dev/null
-  if [ -n "$NARRATOR_STOP" ]; then $NARRATOR_STOP >/dev/null 2>&1; fi
+  if [ "$program" = spd-say ]; then spd-say -S >/dev/null 2>&1; fi
   exit 0
 }
 trap stop TERM INT HUP PIPE
@@ -336,7 +403,7 @@ export function encodedCommand (script: string) {
 }
 
 /** How PowerShell runs one of these scripts: no profile, no prompts, no script policy in the way. */
-export const powershell = (script: string, program = 'powershell') => [program, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
+export const powershell = (script: string, program: string) => [program, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand(script)]
 
 /**
  * The line every speaker waits in on macOS and Linux, shared by every window: it runs the speaker
@@ -355,19 +422,37 @@ dir=$TMPDIR
 [ -n "$dir" ] || dir=/tmp
 dir="$dir/claude-narrator-queue-$(id -u)"
 here=$PWD
-mkdir -p "$dir" 2>/dev/null && cd "$dir" 2>/dev/null || exec "$@"
+# In a temp folder every user shares, someone else may have made it first, or a link by its name to
+# have files emptied and removed elsewhere: only a folder of one's own, closed to the rest, is used.
+mkdir -m 700 "$dir" 2>/dev/null
+if [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -O "$dir" ]; then exec "$@"; fi
+chmod 700 "$dir" 2>/dev/null && cd "$dir" 2>/dev/null || exec "$@"
 mine=$NARRATOR_TICKET-$$
 : > "$mine" 2>/dev/null || { cd "$here"; exec "$@"; }
 pid=
 leave () {
   if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; fi
-  rm -f "$dir/$mine"
+  rm -f "$dir/$mine" "$dir/.$mine"
   if [ "$(readlink "$dir/seat" 2>/dev/null)" = "$$" ]; then rm -f "$dir/seat"; fi
   exit 0
 }
 trap leave TERM INT HUP PIPE
 # A ticket's two parts: the time it was ready, and its process.
 parts () { IFS=-; set -- $1; IFS=' '; born=$1; owner=$2; }
+# Only one cleaner may check and remove a dead speaker's seat. Announce it with a hidden
+# ticket before looking for other cleaners. A killed cleaner leaves only its own ticket.
+reclaim () {
+  ln "$mine" ".$mine" 2>/dev/null || return
+  alone=yes
+  for other in .[0-9]*-*; do
+    [ -e "$other" ] && [ "$other" != ".$mine" ] || continue
+    parts "$other"
+    if kill -0 "$owner" 2>/dev/null; then alone=no; break; fi
+    rm -f "$other"
+  done
+  if [ "$alone" = yes ] && [ "$(readlink seat 2>/dev/null)" = "$holder" ]; then rm -f seat; fi
+  rm -f ".$mine"
+}
 start=$(date +%s)
 while :; do
   now=$(date +%s)
@@ -384,7 +469,7 @@ while :; do
   # First in line, it takes the seat: one speaks at a time, even when a ticket came in late.
   if [ "$ahead" -eq 0 ]; then
     holder=$(readlink seat 2>/dev/null)
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f seat; fi
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then reclaim; fi
     ln -s "$$" seat 2>/dev/null && break
   fi
   if [ "$ahead" -ge 3 ] || [ $((now - start)) -ge 120 ]; then

@@ -1,6 +1,6 @@
 {
   "name": "context-meter",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "The session's context window fill, right above the prompt: gray while there is room, yellow when it is time to /compact, red when a new session is better.",
   "author": {
     "name": "Miguel Ángel Durán (midudev)",
