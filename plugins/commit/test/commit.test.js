@@ -73,3 +73,11 @@ test('recent commits supply the full hash and subject without granting another G
   const hash = git('rev-parse', 'HEAD').trim()
   expect(git('-c', 'log.abbrevCommit=true', '-c', 'log.decorate=true', ...log).trim()).toBe(`${hash} ${subject}`)
 })
+
+test('the prompt checks the issue and origin repositories before offering Closes #N', () => {
+  expect(command).toContain('Bash(git remote get-url origin)')
+  expect(command).toContain('Bash(gh repo view *)')
+  expect(command).toContain('!\`gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true\`')
+  expect(command).toContain('!\`gh repo view "$(git remote get-url origin 2>/dev/null)" --json nameWithOwner,defaultBranchRef')
+  expect(command).toContain('If they name different repositories and `Status`\'s branch is `Origin repo`\'s default branch, ask only the first question and close no issues')
+})
