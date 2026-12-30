@@ -6,6 +6,7 @@ import type { Limit } from '../types'
 const limits = atom({ plugin: 'sub-meter', key: 'limits' } as const, [] as Limit[])
 const view = atom({ plugin: 'sub-meter', key: 'view' } as const, 0) // which window the rotating meter shows
 const tick = atom({ plugin: 'sub-meter', key: 'tick' } as const, 0) // redraws the countdown
+const cost = atom({ plugin: 'sub-meter', key: 'cost' } as const, null as number | null) // what this session has cost, in dollars
 
 const WINDOWS = ['five_hour', 'seven_day']
 const LABELS: Record<string, string> = { five_hour: '5h', seven_day: 'week' }
@@ -84,6 +85,13 @@ function roomOf (e: { surface: string; viewport?: RenderViewport }) {
 }
 
 const colorFor = (percent: number) => (percent >= 90 ? 'error' : percent >= 75 ? 'warning' : 'claude')
+
+/** "$0.42", "$12.30", "$123": what the session has cost; "<$0.01" while it is under a cent. */
+function money (usd: number) {
+  if (usd <= 0) return '$0.00'
+  if (usd < 0.01) return '<$0.01'
+  return usd < 100 ? `$${usd.toFixed(2)}` : `$${Math.round(usd)}`
+}
 
 /**
  * The cell that marks how much of the window has gone by: the last one a bar used at that same pace
@@ -173,6 +181,8 @@ async function begin ($: EngineInterface) {
   }
   seenAt = Number.isFinite(Number(storedAt)) ? Number(storedAt) : 0
 
+  // The cost is this session's own: it is not shared through the store like the limits.
+  await update($, cost, () => usage.cost?.usd ?? null)
   await remember($, fresh)
 
   if (isInteractive) {
@@ -206,6 +216,7 @@ export const register: Register = (on, options) => {
   hintWidth = 0
   const hideCycleHint = options.hideCycleHint !== false
   const hideInterruptHint = options.hideInterruptHint !== false
+  const showCost = options.showCost !== false
   const showTimeMark = options.showTimeMark === true
   const rotateSeconds = Number(options.rotateSeconds)
   rotateMs = (rotateSeconds > 0 ? rotateSeconds : ROTATE_SECONDS) * 1000
@@ -244,6 +255,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
+    // The cost is this session's own: it is not shared through the store like the limits.
+    if (e.cost !== undefined && e.changed.includes('cost')) await update($, cost, () => e.cost?.usd)
     // A cost or context update can carry old limits from before another session's reading.
     if (e.changed.includes('rateLimits')) await remember($, windowsOf(e.rateLimits))
     return next(e)
@@ -255,13 +268,14 @@ export const register: Register = (on, options) => {
   // The desktop app shows the subscription usage itself, so there the footer stays as it is.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const [stored, beneath] = await Promise.all([read($, limits), next(e)])
+    const [stored, beneath, spent] = await Promise.all([read($, limits), next(e), showCost ? read($, cost) : null])
     const all = stored.length > 0 ? stored : reading
-    if (all.length === 0) return beneath
+    const total = spent === null || spent === undefined ? '' : money(spent)
+    if (all.length === 0 && total === '') return beneath
     const rotating = display === 'rotate' && all.length >= 2
     const index = rotating ? await read($, view) : 0
     const shown = visible(all, display, index)
-    if (shown.length === 0) return beneath
+    if (shown.length === 0 && total === '') return beneath
     // Rotation at the default cadence already redraws the countdown. A reading
     // without a reset time needs neither a clock nor a tick subscription.
     const countdown = shown.some(limit => limit.resetsAt !== undefined)
@@ -285,23 +299,28 @@ export const register: Register = (on, options) => {
     const hasPlugin = holdsPlugin(beneath)
     const room = roomOf(e) - (hasBeneath ? below + SEPARATOR.length : 0) - (hasPlugin ? 0 : AROUND)
     const given = hasPlugin ? Math.max(0, BENEATH_FLOOR - below) : 0
-    const short = windows.reduce((sum, w) => sum + w.short, (windows.length - 1) * BETWEEN.length)
+    const short = windows.reduce((sum, w) => sum + w.short, Math.max(0, windows.length - 1) * BETWEEN.length)
+    const totalWidth = total === '' ? 0 : widthOf(total) + (windows.length > 0 ? BETWEEN.length : 0)
     const bars = windows.length * (1 + CELLS)
     const resets = windows.reduce((sum, w) => sum + widthOf(w.reset), 0)
+    // The cost is the first to go where the row is short, then the bar, the reset time, the meter.
     const fit = [
-      { hasBar: true, hasReset: true, width: short + bars + resets },
-      { hasBar: false, hasReset: true, width: short + resets },
-      { hasBar: false, hasReset: false, width: short }
-    ].find(({ hasReset, width }) => width <= (hasReset ? room - given : room))
+      { hasCost: true, hasBar: true, hasReset: true, width: totalWidth + short + bars + resets },
+      { hasCost: false, hasBar: true, hasReset: true, width: short + bars + resets },
+      { hasCost: false, hasBar: false, hasReset: true, width: short + resets },
+      { hasCost: false, hasBar: false, hasReset: false, width: short }
+    ].filter(({ hasCost }) => (hasCost ? total !== '' : windows.length > 0))
+      .find(({ hasReset, width }) => width <= (hasReset && windows.length > 0 ? room - given : room))
     if (!fit) return beneath
 
     const { Box, Text } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="row">
+        {fit.hasCost ? <Text>{total}</Text> : null}
         {windows.map((w, i) => (
           <Box flexDirection="row" key={w.kind}>
-            {i > 0 ? <Text dimColor>{BETWEEN}</Text> : null}
+            {i > 0 || fit.hasCost ? <Text dimColor>{BETWEEN}</Text> : null}
             <Text dimColor>{w.label}</Text>
             {fit.hasBar
               ? w.bar.map((run, at) =>

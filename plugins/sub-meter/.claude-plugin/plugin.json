@@ -26,6 +26,12 @@
       "default": 8,
       "min": 1
     },
+    "showCost": {
+      "type": "boolean",
+      "title": "Show the session's cost",
+      "description": "Draw what the session has cost so far, in dollars, before the windows. Claude Code's own estimate (the one /cost shows), so it can differ from what a gateway bills. Off a subscription it is shown alone.",
+      "default": true
+    },
     "showTimeMark": {
       "type": "boolean",
       "title": "Show the time mark",
