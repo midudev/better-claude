@@ -74,10 +74,11 @@ test('recent commits supply the full hash and subject without granting another G
   expect(git('-c', 'log.abbrevCommit=true', '-c', 'log.decorate=true', ...log).trim()).toBe(`${hash} ${subject}`)
 })
 
-test('the prompt checks the issue and origin repositories before offering Closes #N', () => {
+test('the prompt guards fork default branches using the push URL and base repo default branch', () => {
   expect(command).toContain('Bash(git remote get-url --push origin)')
   expect(command).toContain('Bash(gh repo view *)')
-  expect(command).toContain('!\`gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true\`')
-  expect(command).toContain('!\`gh repo view "$(git remote get-url --push origin 2>/dev/null)" --json nameWithOwner,defaultBranchRef')
-  expect(command).toContain('If they name different repositories and `Status`\'s branch is `Origin repo`\'s default branch, ask only the first question and close no issues')
+  expect(command).toContain('!\`gh repo view --json nameWithOwner,defaultBranchRef --jq \'"\\(.nameWithOwner) \\(.defaultBranchRef.name // "")"\' 2>/dev/null || true\`')
+  expect(command).toContain('!\`git remote get-url --push origin 2>/dev/null || true\`')
+  expect(command).toContain('If `Origin push URL` names a repository other than `Issue repo` and `Status`\'s branch is `Issue repo`\'s default branch, ask only the first question and close no issues')
+  expect(command).not.toContain('Origin repo')
 })
