@@ -1,22 +1,19 @@
 import type { Elements, EngineInterface, EventOf, FsStat, Register, RenderElement } from 'claude-code'
 
-import { excerptOf, languageOf } from './code'
+import { excerptOf, indexText, languageOf } from './code'
 import type { Excerpt } from './code'
 import { blocks, inline, items, markerOf, widthOf, wrap } from './markdown'
 import type { Item, Row, Run } from './markdown'
 import { lineOf, pathOfSpan, pathsIn, resolve } from './paths'
-import { MACOS } from './window'
+import { MACOS, WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, explorer, powershell } from './window'
 
 type Engine = EngineInterface
 type Ui = Elements['terminal']
 type Message = Extract<EventOf['ui.render'], { component: 'AssistantMessage', surface: 'terminal' }>
 type Platform = 'macos' | 'linux' | 'windows' | 'other'
 
-/**
- * A path a reply names that leads somewhere: where it lands, what is there, and the line it names;
- * with no window, the lines of code or text its card shows.
- */
-type Target = { path: string; stat: FsStat; line?: number; code?: Excerpt }
+/** A path a reply names that leads somewhere: where it lands, what is there, and the line it names. */
+type Target = { path: string; stat: FsStat; line?: number }
 /** An item of a list the mod draws: its marker, its runs, the items under it, blank lines before it. */
 type DrawnItem = { marker: string; runs: Run[]; children: DrawnItem[]; gap: number }
 /** A part of a reply: drawn by the engine's Markdown, or by the mod, its paths links. */
@@ -35,26 +32,45 @@ const FOUND_MS = 30_000
 const MISSING_MS = 3_000
 const PLAN_MS = 10_000
 const PLANS = 300
-// The longest side of the preview's picture, in points, and the most seconds the window stays.
+// The longest side of the preview's picture, in points, and the most seconds the window stays; the
+// line under it that says what a click does, by system.
 const WINDOW_SIZE = 360
 const WINDOW_LIFE = 60
-// The largest file of code or text read for its lines; the lines the window shows, the lines and
-// columns a card shows.
+const WINDOW_HINT = { macos: 'click: show in Finder · ⌥ click: open', windows: 'click: show in Explorer · Alt click: open' }
+// How long the pointer rests on a path before its window opens: crossing a list of paths opens
+// none. How long a window stays once the pointer left its path, in case it comes back. How many
+// programs in a row may fail to start before the terminal shows the cards.
+const OPEN_MS = 150
+const LEAVE_MS = 200
+const FAILURES = 3
+// The largest file of code or text read for its lines, and the lines the window shows.
 const CODE_BYTES = 1024 * 1024
 const WINDOW_LINES = 20
-const CARD_LINES = 8
-const CARD_COLUMNS = 100
+// The most characters the window's lines may take as QUICK_PEEK_CODE: Windows holds 32,767 in a
+// variable, its name and `=` among them.
+const CODE_CHARS = 32_000
 
-const stats = new Map<string, { stat: FsStat | null; at: number }>()
-const plans = new Map<string, { plan: Plan | null; at: number }>()
-const excerpts = new Map<string, Excerpt | null>()
+// Replace the maps on /clear and /resume so unfinished reads only populate the old cache.
+const freshCache = () => ({
+  stats: new Map<string, { stat: FsStat | null; at: number }>(),
+  plans: new Map<string, { plan: Plan | null; at: number }>(),
+  excerpts: new Map<string, Excerpt | null>()
+})
+let cache = freshCache()
 let platform: Promise<Platform> | undefined
 let wsl: Promise<boolean> | undefined
-// Whether a hover opens a window by the pointer (macOS); else each path carries a card the
-// terminal reveals over it. The path the pointer is on, and the part it is on; the window open.
-let windowing = false
+let windowsRoot: Promise<string> | undefined
+// The system whose window a hover opens by the pointer (macOS, Windows); else none, and each path
+// carries a card the terminal reveals on hover. The path the pointer is on, and the part it is on;
+// the window open; how many programs in a row ended without showing one. On Windows, where the
+// compiled window is.
+let windowing: 'macos' | 'windows' | undefined
 let hovered: { path: string; line: number | undefined; target: string } | undefined
 let window: { path: string; line: number | undefined; isOpen: boolean } | undefined
+let failures = 0
+// How many times the pointer left a path: only the last leave may close the window.
+let leaves = 0
+let assembly: Promise<string | undefined> | undefined
 
 /** The system the session runs on, asked once. */
 function platformOf ($: Engine) {
@@ -66,6 +82,21 @@ function platformOf ($: Engine) {
   return platform
 }
 
+// Program paths must never be relative to the project or refer to a network share.
+const LOCAL_DRIVE = /^[a-z]:[\\/]/i
+
+/** The Windows folder the session names (SystemRoot), else C:\Windows: where its programs are. */
+function windowsRootOf ($: Engine) {
+  windowsRoot ??= (async () => {
+    const root = await $.env.get('SystemRoot')
+    return root && LOCAL_DRIVE.test(root) ? root.replace(/[\\/]+$/, '') : 'C:\\Windows'
+  })()
+  return windowsRoot
+}
+
+/** How PowerShell runs `script`: by its full path, in the Windows folder. */
+const powershellOf = async ($: Engine, script: string) => powershell(script, await windowsRootOf($))
+
 /** Whether the session runs under WSL: Linux, on a Windows desktop, whose file manager shows the path. */
 function wslOf ($: Engine) {
   wsl ??= (async () => (await platformOf($)) === 'linux' && (await $.env.get('WSL_DISTRO_NAME')) !== undefined)()
@@ -74,29 +105,55 @@ function wslOf ($: Engine) {
 
 /** What is at `path`, looked at again once its answer is old; null where nothing is. */
 async function statOf ($: Engine, path: string) {
+  const { stats } = cache
   const now = Date.now()
   const known = stats.get(path)
   if (known && now - known.at < (known.stat ? FOUND_MS : MISSING_MS)) return known.stat
   const stat = await $.fs.stat(path).catch(() => null)
+  if (stats.size >= PLANS * 4 && !stats.has(path)) stats.delete(stats.keys().next().value!)
   stats.set(path, { stat: stat && stat.kind !== 'other' ? stat : null, at: now })
   return stats.get(path)!.stat
 }
 
-/**
- * The `rows` lines a preview shows of the file at `path`, around `line` when it names one: null
- * for a file that is no code nor text, too large, or holds none. Read again once the file changes.
- */
-async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, rows: number) {
+type Reads = Map<string, Promise<ReturnType<typeof indexText>>>
+/** The window reuses the same file read when retrying with fewer rows. */
+async function excerptAt ($: Engine, path: string, stat: FsStat, line: number | undefined, reads: Reads, rows: number) {
+  const { excerpts } = cache
   const language = languageOf(path)
   if (!language || stat.kind !== 'file' || stat.size > CODE_BYTES) return null
   const key = `${path}\n${stat.size}\n${stat.mtimeMs}\n${line ?? 0}\n${rows}`
   const known = excerpts.get(key)
   if (known !== undefined) return known
-  const text = await $.fs.read(path).catch(() => undefined)
-  const excerpt = typeof text === 'string' ? excerptOf(text, language, line, rows) ?? null : null
+  let reading = reads.get(path)
+  if (!reading) {
+    reading = $.fs.read(path).then(indexText).catch(() => undefined)
+    reads.set(path, reading)
+  }
+  const file = await reading
+  // Another link to exactly the same line may have finished on this same read.
+  const cached = excerpts.get(key)
+  if (cached !== undefined) return cached
+  const excerpt = excerptOf(file, language, line, rows) ?? null
   if (excerpts.size >= PLANS) excerpts.delete(excerpts.keys().next().value!)
   excerpts.set(key, excerpt)
   return excerpt
+}
+
+/**
+ * The lines the window shows of the file at `path`, as QUICK_PEEK_CODE tells them: `WINDOW_LINES`,
+ * or fewer around `line` where their tokens make them longer than `CODE_CHARS`. One line always
+ * fits (it is cut at 240 characters); undefined for a file that is no code nor text.
+ */
+async function codeOf ($: Engine, path: string, stat: FsStat, line: number | undefined) {
+  const reads: Reads = new Map()
+  for (let rows = WINDOW_LINES; rows > 0; rows--) {
+    const code = await excerptAt($, path, stat, line, reads, rows)
+    if (!code) return undefined
+    const { source, ...shown } = code
+    const json = JSON.stringify(shown)
+    if (json.length <= CODE_CHARS) return json
+  }
+  return undefined
 }
 
 /** A run cut where it names a path, each path a run of its own carrying the target it links to. */
@@ -118,15 +175,18 @@ function link (run: Run, found: { start: number; end: number; link: number }[]):
  * own Markdown. Null when no path in it leads anywhere: the engine draws the reply.
  */
 async function planOf ($: Engine, text: string): Promise<Plan | null> {
+  // Even a bare filename needs an extension. Skip Markdown parsing and host calls for prose.
+  if (!/[\\/]|\.[a-z]/i.test(text)) return null
+  const { plans } = cache
   // A relative path leads from the folder the shell is in, or else from the project's: Claude
   // names paths from the project even after a `cd` took the shell into one of its folders.
-  const cwd = await $.session.cwd()
-  const root = await $.session.root().catch(() => cwd)
+  const [cwd, project] = await Promise.all([$.session.cwd(), $.session.root().catch(() => undefined)])
+  const root = project ?? cwd
   const key = `${cwd}\n${root}\n${text}`
   const known = plans.get(key)
   if (known && Date.now() - known.at < PLAN_MS) return known.plan
 
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+  const home = text.includes('~') ? (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) : undefined
   type Pending = { run: Run; found: { start: number; end: number; paths: string[]; line?: number }[] }
   const pending: Pending[] = []
   const runsOf = (source: string) =>
@@ -157,6 +217,7 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
 
   const paths = [...new Set(pending.flatMap(entry => entry.found.flatMap(found => found.paths)))]
   const found = new Map((await Promise.all(paths.map(async path => [path, await statOf($, path)] as const))).filter(([, stat]) => stat !== null) as [string, FsStat][])
+  if (plans !== cache.plans) return null
   const targets: Target[] = []
   const finish = (runs: Pending[]) =>
     runs.flatMap(({ run, found: named }) => {
@@ -185,13 +246,6 @@ async function planOf ($: Engine, text: string): Promise<Plan | null> {
     if (part.kind === 'markdown' && last?.kind === 'markdown') last.text += '\n'.repeat(part.gap + 1) + part.text
     else parts.push(part)
   })
-  // With no window, a card shows a file of code or text: its lines are read now.
-  if (!windowing) {
-    await Promise.all(targets.map(async target => {
-      const code = await excerptAt($, target.path, target.stat, target.line, CARD_LINES)
-      if (code) target.code = code
-    }))
-  }
   const plan = targets.length > 0 ? { parts, targets } : null
   if (plans.size >= PLANS) plans.delete(plans.keys().next().value!)
   plans.set(key, { plan, at: Date.now() })
@@ -207,11 +261,10 @@ const ago = (ms: number) => {
   return `${value} ${unit} ago`
 }
 
-/** The line the terminal shows over a path where no window can: what it is, and what a click does. */
+/** The terminal card shows the size and age of a file without reading its contents. */
 function cardOf (target: Target) {
-  const name = target.path.slice(target.path.lastIndexOf('/') + 1) || target.path
   const what = target.stat.kind === 'dir' ? 'folder' : sizeOf(target.stat.size)
-  return ` ${name} · ${what} · ${ago(target.stat.mtimeMs)} · click: show in folder `
+  return ` ${what} · ${ago(target.stat.mtimeMs)} `
 }
 
 /**
@@ -219,15 +272,16 @@ function cardOf (target: Target) {
  * `Client` that takes the pointer.
  */
 function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts: Map<number, number>) {
-  const { Box, Client, Code, Link, Text } = ui
+  const { Box, Client, Link, Text } = ui
   return rows.map(row => {
     let column = 0
     return (
       <Box flexDirection="row">
         {row.length === 0 && <Text> </Text>}
-        {row.map(run => {
+        {row.map((run, i) => {
           const at = column
-          column += widthOf(run.text)
+          const runWidth = widthOf(run.text)
+          column += runWidth
           const { bold, italic, strike, code, href } = run.style
           if (run.link === undefined) {
             const style = { bold, italic, strikethrough: strike, ...(code && { color: 'permission' }) }
@@ -239,19 +293,17 @@ function drawRows (ui: Ui, rows: Row[], width: number, targets: Target[], parts:
           const props = { label: run.text, path: target.path, ...(target.line !== undefined && { line: target.line }), ...(bold && { bold }), ...(italic && { italic }), ...(strike && { strike }) }
           const client = <Client key={`path:${run.link}:${part}`} module="./link.tsx" props={props} />
           if (windowing) return client
-          // No window: a card over the path, which the terminal reveals while the pointer is on it,
-          // moved left as far as it needs to end inside the reply. A file of code or text shows its
-          // lines under the card's line, coloured by the engine, on the background of the theme.
+          // Leave the row above clear for the terminal's own tooltip whenever the card fits
+          // beside the path. Otherwise align it above the path and keep it inside the reply.
           const card = cardOf(target)
-          const excerpt = target.code
-          const cardWidth = Math.min(excerpt ? Math.max(widthOf(card), CARD_COLUMNS) : widthOf(card), width)
-          const left = Math.max(-at, Math.min(0, width - at - cardWidth))
+          const cardWidth = Math.min(widthOf(card), width)
+          const isBeside = i === row.length - 1 && column + 1 + cardWidth <= width
+          const left = isBeside ? runWidth + 1 : Math.min(Math.max(0, runWidth - cardWidth), width - at - cardWidth)
           return (
             <Box key={`card:${run.link}:${part}`}>
               {client}
-              <Box position="absolute" top={-1 - (excerpt?.lines.length ?? 0)} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }} {...(excerpt && { backgroundColor: 'inverseText' })}>
+              <Box position="absolute" top={isBeside ? 0 : -1} left={left} width={cardWidth} flexDirection="column" display="none" hover={{ display: 'flex' }}>
                 <Text inverse wrap="truncate-end">{card}</Text>
-                {excerpt && <Code source={excerpt.source} path={target.path} startLine={excerpt.first} wrap="truncate-end" />}
               </Box>
             </Box>
           )
@@ -317,19 +369,28 @@ function swap (drawn: RenderElement, mine: RenderElement): RenderElement {
 /** Shows `path` in the system's file manager, selected; with `isOpening`, opens it instead. */
 async function reveal ($: Engine, path: string, isOpening: boolean) {
   const run = (argv: string[]) => $.process.run(argv).catch(() => undefined)
-  if (await wslOf($)) {
-    const windows = (await run(['wslpath', '-w', path]))?.stdout.trim()
-    if (windows) await run(isOpening ? ['explorer.exe', windows] : ['explorer.exe', `/select,${windows}`])
-    return
-  }
-  const system = await platformOf($)
+  const [system, isWsl] = await Promise.all([platformOf($), wslOf($)])
   if (system === 'macos') {
     await run(isOpening ? ['open', path] : ['open', '-R', path])
     return
   }
-  if (system === 'windows') {
-    const windows = path.replaceAll('/', '\\')
-    await run(isOpening ? ['explorer', windows] : ['explorer', `/select,${windows}`])
+  if (system === 'windows' || isWsl) {
+    // Windows' shell is asked the same way under WSL, the path in its Windows form, PowerShell as
+    // `powershell.exe`, its variables crossing over through WSLENV.
+    const windows = isWsl ? (await run(['wslpath', '-w', path]))?.stdout.trim() : path.replaceAll('/', '\\')
+    if (!windows) return
+    // A folder opens in its own window: selected, it would show in its parent's.
+    const isFolder = (await statOf($, path))?.kind === 'dir'
+    const { argv, env } = explorer(windows, isOpening || isFolder, isWsl ? undefined : await windowsRootOf($))
+    if (!isWsl) {
+      const asked = await $.process.run(argv, { env }).catch(() => undefined)
+      // PowerShell may not run (AppLocker): Explorer itself, by its full path. One that ran and ended
+      // by its own deadline, Explorer hanging, says another code.
+      if (asked === undefined || asked.exitCode === 1) await run([`${await windowsRootOf($)}\\explorer.exe`, isOpening || isFolder ? windows : `/select,${windows}`])
+      return
+    }
+    const inherited = await $.env.get('WSLENV')
+    await $.process.run(['powershell.exe', ...argv.slice(1)], { env: { ...env, WSLENV: [inherited, ...Object.keys(env)].filter(Boolean).join(':') } }).catch(() => undefined)
     return
   }
   if (isOpening) {
@@ -345,37 +406,121 @@ async function reveal ($: Engine, path: string, isOpening: boolean) {
 /**
  * Shows `path` in a window by the pointer till `closeWindow`; a file of code or text, its lines
  * around `line`. The program says `.` ten times a second, so the loop wakes to see it was closed,
- * and leaving the loop ends the program. One that ends without having shown a window, on a path
- * that is there, says the system shows none: from then on the terminal shows the cards.
+ * and leaving the loop ends the program. One that says it cannot show this path (`skip: …`)
+ * changes nothing: the next may show. One that says the system shows no window (`error: …`), one
+ * on macOS that ends without showing one, or on Windows `FAILURES` in a row, give the terminal
+ * the cards from then on.
  */
 async function openWindow ($: Engine, path: string, line: number | undefined) {
   closeWindow()
+  const system = windowing
+  if (!system) return
   const opening = { path, line, isOpen: true }
   window = opening
-  const env: Record<string, string> = { QUICK_PEEK_FILE: path, QUICK_PEEK_SIZE: String(WINDOW_SIZE), QUICK_PEEK_LIFE: String(WINDOW_LIFE), QUICK_PEEK_HINT: 'click: show in Finder · ⌥ click: open' }
-  const stat = await statOf($, path)
-  const code = stat && (await excerptAt($, path, stat, line, WINDOW_LINES))
-  if (!opening.isOpen) return
-  if (code) {
-    const { source, ...shown } = code
-    env.QUICK_PEEK_CODE = JSON.stringify(shown)
+  // Only once the pointer rests on the path: one program, not one for each path it crosses.
+  await $.clock.sleep(OPEN_MS)
+  if (!opening.isOpen || !isOn(path, line)) {
+    if (window === opening) closeWindow()
+    return
   }
+  const env: Record<string, string> = { QUICK_PEEK_FILE: path, QUICK_PEEK_SIZE: String(WINDOW_SIZE), QUICK_PEEK_LIFE: String(WINDOW_LIFE), QUICK_PEEK_HINT: WINDOW_HINT[system] }
+  const stat = await statOf($, path)
+  const code = stat && (await codeOf($, path, stat, line))
+  if (!opening.isOpen) return
+  env.QUICK_PEEK_CODE = code || ''
+  env.QUICK_PEEK_DRY = ''
+  let argv = ['osascript', '-l', 'JavaScript', '-e', MACOS]
+  let isDirect = false
+  if (system === 'windows') {
+    // The window, compiled once into an exe by PowerShell, starts on its own: in a third of
+    // PowerShell's time and memory. PowerShell runs it for a PDF, whose first page it renders, and
+    // where the exe does not start; it is told the C#, too long for a command line, in the environment.
+    const exe = !code && /\.pdf$/i.test(path) ? undefined : await assemblyOf($)
+    const cached = exe ? await checkBuild($, exe).catch(() => 'memory') : 'memory'
+    // PowerShell only ever receives an output path. PDFs and a refused cache use memory.
+    env.QUICK_PEEK_ASSEMBLY = exe && cached !== 'memory' ? exe : ''
+    env.QUICK_PEEK_PDF_MS = ''
+    isDirect = cached === 'verified'
+    argv = exe && isDirect ? [exe] : await powershellOf($, WINDOWS)
+    if (!isDirect) env.QUICK_PEEK_TYPES = WINDOWS_TYPES
+  }
+  // The pointer may have gone to another path while the mod looked for the exe: nothing starts.
+  if (!opening.isOpen) return
+  let { isShown, said } = await show($, opening, argv, env)
+  if (isDirect && !isShown && opening.isOpen && !/^(skip|error):/m.test(said)) {
+    // An exe that did not start (AppLocker may refuse one in a user's folder; an antivirus may hold
+    // one it scans): PowerShell shows this window. Nothing is kept: the next hover tries the exe.
+    $.ui.log(`quick-peek: the window's exe did not start (${reasonOf(said)}); PowerShell runs it`, { to: 'debug' })
+    ;({ isShown, said } = await show($, opening, await powershellOf($, WINDOWS), { ...env, QUICK_PEEK_TYPES: WINDOWS_TYPES, QUICK_PEEK_ASSEMBLY: '' }))
+  }
+  if (window === opening) window = undefined
+  if (isShown) failures = 0
+  if (isShown || !opening.isOpen) return
+  if (/^skip:/m.test(said)) {
+    $.ui.log(`quick-peek: no window for ${path} (${reasonOf(said)})`, { to: 'debug' })
+    return
+  }
+  // On Windows a program that failed to start (many PowerShells at once) may start the next time;
+  // on macOS, osascript that failed fails again.
+  if (system === 'windows' && !/^error:/m.test(said) && ++failures < FAILURES) {
+    $.ui.log(`quick-peek: no window (${reasonOf(said)}); the next hover tries again`, { to: 'debug' })
+    return
+  }
+  $.ui.log(`quick-peek: no window (${reasonOf(said)}); the terminal shows the cards`, { to: 'debug' })
+  windowing = undefined
+  cache.plans.clear()
+}
+
+/** Runs the window's program till it ends or `opening` closes: whether it showed a window, and what it said. */
+async function show ($: Engine, opening: { isOpen: boolean }, argv: string[], env: Record<string, string>) {
   let isShown = false
   let said = ''
+  let building = Boolean(env.QUICK_PEEK_TYPES && env.QUICK_PEEK_ASSEMBLY)
   try {
-    for await (const { text } of $.process.spawn({ argv: ['osascript', '-l', 'JavaScript', '-e', MACOS], env })) {
-      if (said.length < 2000) said += text
-      if (/^shown$/m.test(text)) isShown = true
+    for await (const { stream, text } of $.process.spawn({ argv, env })) {
+      if (said.length < 2000) said += text.slice(0, 2000 - said.length)
+      if (building && stream === 'stdout') {
+        const sha256 = /^built ([A-Za-z0-9+/]{43}=)\r?\n/.exec(said)?.[1]
+        if (sha256) {
+          building = false
+          await $.store.set('windowBuild', { name: WINDOWS_BUILD, sha256 }).catch(() => undefined)
+        }
+      }
+      if (!isShown && /^shown$/m.test(said)) isShown = true
       if (!opening.isOpen) break
     }
   } catch (error) {
     said += error instanceof Error ? error.message : String(error)
   }
-  if (window === opening) window = undefined
-  if (isShown || !opening.isOpen || /^error: not there/m.test(said)) return
-  $.ui.log(`quick-peek: no window (${said.replace(/\.\n/g, '').trim().slice(0, 300) || 'the program could not start'}); the terminal shows the cards`, { to: 'debug' })
-  windowing = false
-  plans.clear()
+  return { isShown, said }
+}
+
+/** What a program said as it failed, to log: PowerShell may write in UTF-16, its NULs dropped. */
+const reasonOf = (said: string) => said.replaceAll('\u0000', '').replace(/\.\r?\n/g, '').trim().slice(0, 300) || 'the program could not start'
+
+/**
+ * Where the compiled window is kept, named by its source's hash: a folder of the user's own, in
+ * LOCALAPPDATA, where no other user may leave a program of that name. With none, no exe is kept.
+ */
+function assemblyOf ($: Engine) {
+  assembly ??= (async () => {
+    const local = await $.env.get('LOCALAPPDATA')
+    return local && LOCAL_DRIVE.test(local) ? `${local.replace(/[\\/]+$/, '')}\\quick-peek\\${WINDOWS_BUILD}` : undefined
+  })()
+  return assembly
+}
+
+// The name identifies the source, not the contents of the exe. Match the bytes
+// against what our compiler reported, even on a second hover in the same session.
+async function checkBuild ($: Engine, exe: string) {
+  if (!await $.fs.exists(exe)) return 'compile'
+  const stat = await $.fs.stat(exe)
+  if (stat.kind !== 'file' || stat.isLink) return 'memory'
+  const saved = await $.store.get('windowBuild') as { name?: string; sha256?: string } | undefined
+  if (saved?.name !== WINDOWS_BUILD || !saved.sha256 || stat.size > 4 * 1024 * 1024) return 'compile'
+  const { base64 } = await $.fs.read(exe, { as: 'bytes' })
+  const digest = await crypto.subtle.digest('SHA-256', Uint8Array.fromBase64(base64))
+  return new Uint8Array(digest).toBase64() === saved.sha256 ? 'verified' : 'compile'
 }
 
 function closeWindow () {
@@ -384,21 +529,39 @@ function closeWindow () {
 }
 
 /**
+ * Whether the pointer is on `path` naming `line`: asked as a function, as it may move while the
+ * caller waits.
+ */
+function isOn (path: string, line: number | undefined) {
+  return hovered?.path === path && hovered.line === line
+}
+
+/**
  * The pointer came onto a part of `path` naming `line` (`target`, the part's address): its preview
- * opens, unless it is open.
+ * opens, unless it is open: one about to close, as the pointer had left, stays.
  */
 function over ($: Engine, path: string, line: number | undefined, target: string) {
-  const isOpen = hovered?.path === path && hovered.line === line && window?.path === path && window.line === line && window.isOpen
   hovered = { path, line, target }
-  if (isOpen || !windowing) return
+  if (!windowing || (window?.path === path && window.line === line && window.isOpen)) return
   void openWindow($, path, line)
 }
 
-/** The pointer left a part: the preview closes, unless the pointer is already on another part of it. */
-function off (target: string) {
+/**
+ * The pointer left a part: the preview closes a moment later, unless the pointer is back on its
+ * path. A terminal may say the pointer left as it comes on (Windows': a few milliseconds after),
+ * and a window ended and opened again would blink, and come later.
+ */
+async function off ($: Engine, target: string) {
   if (hovered?.target !== target) return
   hovered = undefined
-  closeWindow()
+  const closing = window
+  if (!closing) return
+  const leave = ++leaves
+  await $.clock.sleep(LEAVE_MS)
+  // A later leave decides: the pointer came back and left again, and may come back in its time.
+  if (leave !== leaves || isOn(closing.path, closing.line)) return
+  closing.isOpen = false
+  if (window === closing) window = undefined
 }
 
 export const register: Register = (on, options) => {
@@ -406,14 +569,15 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const [system, sshConnection, sshTty] = await Promise.all([platformOf($), $.env.get('SSH_CONNECTION'), $.env.get('SSH_TTY')])
     // A window opens on the desktop the session runs on: not over SSH, where that is another machine's.
-    windowing = options.window !== false && e.isInteractive && system === 'macos' && sshConnection === undefined && sshTty === undefined
-    plans.clear()
-    stats.clear()
-    excerpts.clear()
+    const hasWindow = options.window !== false && e.isInteractive && sshConnection === undefined && sshTty === undefined
+    windowing = hasWindow && (system === 'macos' || system === 'windows') ? system : undefined
+    failures = 0
+    cache = freshCache()
     return result
   })
 
   on('session.end', ($, e, next) => {
+    cache = freshCache()
     hovered = undefined
     closeWindow()
     return next(e)
@@ -449,7 +613,7 @@ export const register: Register = (on, options) => {
       return result
     }
     if (data.isOver === true) over($, data.path, typeof data.line === 'number' ? data.line : undefined, target)
-    else off(target)
+    else void off($, target)
     return result
   })
 

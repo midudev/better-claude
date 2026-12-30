@@ -14,7 +14,9 @@
 // - `move` takes the working tree from one tree to another with `read-tree -m -u`: files the
 //   target lacks are removed, files it has are written. The caller snapshots first whatever
 //   it wants to keep a way back to. An ignored file is never in a snapshot, so a move that
-//   would write over one refuses (MoveBlocked) instead of losing it.
+//   would write over or remove one refuses (MoveBlocked) instead of losing it.
+
+import { displayPath } from './format.js'
 
 export const REF_ROOT = 'refs/time-machine'
 // Snapshots are no one's commits: a fixed identity, so a repository without user.name works
@@ -38,7 +40,7 @@ const seededFrom = new Map()
 export class MoveBlocked extends Error {
   /** @param {string[]} paths @param {string} [why] */
   constructor (paths, why) {
-    super(why ?? `it would write over ignored files no snapshot holds (${paths.join(', ')})`)
+    super(why ?? `it would write over ignored files no snapshot holds (${paths.map(displayPath).join(', ')})`)
     this.name = 'MoveBlocked'
     this.paths = paths
   }
@@ -50,7 +52,8 @@ async function git (run, argv, init = {}) {
     const said = (result.stderr || result.stdout || '').trim().split('\n')[0]
     throw new Error(`git ${argv[0]}: ${said || `exit ${result.exitCode}`}`)
   }
-  return result.stdout.trim()
+  if (result.isStdoutTruncated) throw new Error(`git ${argv[0]}: incomplete output`)
+  return result.stdout.replace(/\r?\n$/, '')
 }
 
 /**
@@ -59,7 +62,10 @@ async function git (run, argv, init = {}) {
  */
 export async function locate (run, cwd, session) {
   try {
-    const [top, gitDir] = await Promise.all([
+    const paths = await git(run, ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd })
+    const lines = paths.split(/\r?\n/)
+    // A folder name can itself contain a newline. Only then ask for the two paths separately.
+    const [top, gitDir] = lines.length === 2 ? lines : await Promise.all([
       git(run, ['rev-parse', '--show-toplevel'], { cwd }),
       git(run, ['rev-parse', '--absolute-git-dir'], { cwd })
     ])
@@ -92,53 +98,42 @@ export function isSeeded (index) {
 export async function treeOf (run, repo) {
   const init = { cwd: repo.top, env: indexEnv(repo) }
   const { index } = repo
-  const head = await headOf(run, repo)
-  // The index is seeded from HEAD, so a tracked file the .gitignore matches stays in it, and
-  // seeded again when HEAD moves (a commit, a checkout); a one-tree merge keeps the stat data
-  // of the entries HEAD has unchanged
-  if (head !== null && seededFrom.get(index) !== head) {
-    // A missing index starts as a copy of the repository's: it carries the stat data of every
-    // file, so git hashes only what changed instead of the whole tree (12.8k files: 424 ms to
-    // 96). Where `cp` cannot start (Windows outside Git Bash) it starts empty, just slower
-    if (!seededFrom.has(index)) await run(['cp', '-n', `${repo.gitDir}/index`, index], { cwd: repo.top }).catch(() => undefined)
-    // A copy taken mid-merge holds unmerged entries, which a one-tree merge refuses for good:
-    // then the index starts over from HEAD, without the stat data
-    await git(run, ['read-tree', '-m', 'HEAD'], init).catch(() => git(run, ['read-tree', 'HEAD'], init))
+  // Check before add. A file saved once is tracked in the private index: if it
+  // becomes ignored, even removing it again after add leaves its new blob in Git.
+  // Include paths deleted from the index but tracked by HEAD, in case they reappear.
+  const seeded = seededFrom.get(index)
+  const [head, ignored] = await Promise.all([
+    headOf(run, repo),
+    // If the old commit is gone or the list is incomplete, start from HEAD too.
+    seeded && git(run, ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard', `--with-tree=${seeded}`], init).catch(() => true)
+  ])
+  if (head === null) {
+    await git(run, ['read-tree', '--empty'], init)
+    forget(index)
+  } else if (head !== seeded || ignored) {
+    // Rebuild from the exact commit we checked, keeping stat data for unchanged files.
+    // On the first snapshot copy the real index for its stat data where cp is available.
+    if (!seeded) await run(['cp', '-n', `${repo.gitDir}/index`, index], { cwd: repo.top }).catch(() => undefined)
+    // An index copied mid-merge may have unmerged entries. Retry without the stat data.
+    await git(run, ['read-tree', '-m', head], init).catch(() => git(run, ['read-tree', head], init))
     seededFrom.set(index, head)
   }
   await git(run, ['add', '-A', '--', '.'], init)
-  await untrackIgnored(run, repo, head, init)
   return { tree: await git(run, ['write-tree'], init), head }
 }
 
-/**
- * A file the index holds stays in it after the .gitignore starts matching it: a .env saved
- * once, then ignored, would carry every secret written to it into the snapshots. Such files
- * leave the index, unless HEAD tracks them (then they are the repository's to keep).
- */
-async function untrackIgnored (run, repo, head, init) {
-  const ignored = (await git(run, ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], init)).split('\0').filter(Boolean)
-  if (ignored.length === 0) return
-  let leave = ignored
-  if (head !== null) {
-    // `missing` for each path HEAD does not have, in one process
-    const found = await git(run, ['cat-file', '--batch-check'], { cwd: repo.top, stdin: ignored.map(path => `${head}:${path}\n`).join('') })
-    const lines = found.split('\n')
-    leave = ignored.filter((_, i) => lines[i]?.endsWith(' missing'))
-  }
-  if (leave.length === 0) return
-  await git(run, ['rm', '-q', '--cached', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...init, stdin: leave.map(path => `:(literal)${path}`).join('\0') })
-}
-
 async function headOf (run, repo) {
-  const result = await run(['git', 'rev-parse', '-q', '--verify', 'HEAD'], { cwd: repo.top })
-  return result.exitCode === 0 ? result.stdout.trim() : null
+  const result = await run(['git', 'rev-parse', '-q', '--verify', 'HEAD'], { cwd: repo.top, timeoutMs: TIMEOUT_MS })
+  if (result.isStdoutTruncated) throw new Error('time-machine: incomplete HEAD')
+  if (result.exitCode === 1) return null
+  if (result.exitCode !== 0 || !result.stdout.trim()) throw new Error('time-machine: could not read HEAD')
+  return result.stdout.trim()
 }
 
 export async function keep (run, repo, { tree, head }, ref, message) {
   const parent = head ? ['-p', head] : []
   const commit = await git(run, ['commit-tree', tree, ...parent, '-m', message], { cwd: repo.top, env: IDENTITY })
-  await git(run, ['update-ref', ref, commit], { cwd: repo.top })
+  await pin(run, repo, ref, commit)
   return commit
 }
 
@@ -163,9 +158,9 @@ async function whole (run, repo, argv) {
  * A git `-z` listing, every entry: one cut at the engine's 4 MiB of output would hide the
  * entries past the cut, so it refuses the move instead (MoveBlocked, with no paths).
  */
-async function every (run, repo, argv, { stdin, okCodes = [0] } = {}) {
-  const result = await run(['git', ...argv], { cwd: repo.top, timeoutMs: TIMEOUT_MS, ...(stdin === undefined ? {} : { stdin }) })
-  if (!okCodes.includes(result.exitCode)) throw new Error(`git ${argv[0]}: ${(result.stderr || '').trim().split('\n')[0] || `exit ${result.exitCode}`}`)
+async function every (run, repo, argv, env) {
+  const result = await run(['git', ...argv], { cwd: repo.top, timeoutMs: TIMEOUT_MS, ...(env && { env }) })
+  if (result.exitCode !== 0) throw new Error(`git ${argv[0]}: ${(result.stderr || '').trim().split('\n')[0] || `exit ${result.exitCode}`}`)
   if (result.isStdoutTruncated) throw new MoveBlocked([], 'it changes more files than can all be checked for ignored ones')
   return result.stdout.split('\0').filter(Boolean)
 }
@@ -173,14 +168,25 @@ async function every (run, repo, argv, { stdin, okCodes = [0] } = {}) {
 /** What changed from tree `a` to tree `b`: `[{ path, status, added, removed }]`. */
 export async function changes (run, repo, a, b) {
   if (a === b) return []
-  const [numstat, status] = await Promise.all([
-    whole(run, repo, ['diff', '--numstat', '--no-renames', '-z', a, b]),
-    whole(run, repo, ['diff', '--name-status', '--no-renames', '-z', a, b])
-  ])
+  const diff = ['diff', '--no-renames', '-z']
+  const both = await run(['git', ...diff, '--raw', '--numstat', a, b], { cwd: repo.top, timeoutMs: TIMEOUT_MS })
+  if (both.exitCode !== 0) throw new Error(`git diff: ${(both.stderr || '').trim().split('\n')[0] || `exit ${both.exitCode}`}`)
   const statusOf = new Map()
-  const parts = status.split('\0').filter(Boolean)
-  for (let i = 0; i + 1 < parts.length; i += 2) statusOf.set(parts[i + 1], parts[i])
-  return numstat.split('\0').filter(Boolean).map(line => {
+  let numstat
+  if (!both.isStdoutTruncated) {
+    // The raw entries come first, each `:<modes> <objects> <status>`, then its path
+    const parts = both.stdout.split('\0')
+    let at = 0
+    for (; parts[at]?.startsWith(':'); at += 2) statusOf.set(parts[at + 1], parts[at].slice(parts[at].lastIndexOf(' ') + 1))
+    numstat = parts.slice(at)
+  } else {
+    // Too long for one listing: each on its own, so the counts are not the part cut off
+    const [counts, names] = await Promise.all([whole(run, repo, [...diff, '--numstat', a, b]), whole(run, repo, [...diff, '--name-status', a, b])])
+    const parts = names.split('\0')
+    for (let i = 0; i + 1 < parts.length; i += 2) statusOf.set(parts[i + 1], parts[i])
+    numstat = counts.split('\0')
+  }
+  return numstat.filter(Boolean).map(line => {
     // `added<TAB>removed<TAB>path`: a path may hold tabs of its own, so only the first two split
     const first = line.indexOf('\t')
     const second = line.indexOf('\t', first + 1)
@@ -197,6 +203,63 @@ export async function changes (run, repo, a, b) {
   })
 }
 
+const FOLDER_END = '/'
+
+/** The folders a path is in, the nearest to the root first. @param {string} path */
+function foldersOf (path) {
+  const folders = []
+  for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) folders.push(path.slice(0, at))
+  return folders
+}
+
+/**
+ * What stands on disk where the files `added` would be written, and no snapshot holds: an ignored
+ * file by that name, one inside a folder by that name, or one by the name of a folder it needs.
+ * read-tree would remove any of them without a word. Asked of Time Machine's own index, which
+ * holds what the last snapshot did: a file staged by the person alone counts too.
+ */
+async function inTheWay (run, repo, added) {
+  const env = indexEnv(repo)
+  // A folder with nothing of the snapshot's in it is one entry, `node_modules/`
+  const listing = ['ls-files', '-z', '--others', '--directory', '--no-empty-directory']
+  const others = await every(run, repo, listing, env)
+  if (others.length === 0) return []
+  const ignoreCase = await git(run, ['config', '--bool', '--default=false', 'core.ignorecase'], { cwd: repo.top }) === 'true'
+  const key = path => ignoreCase ? path.toLowerCase() : path
+  const files = new Map(others.filter(path => !path.endsWith(FOLDER_END)).map(path => [key(path), path]))
+  const folders = new Set(others.filter(path => path.endsWith(FOLDER_END)).map(path => key(path.slice(0, -1))))
+  // Each folder that holds one of them, with the first it holds
+  const holding = new Map()
+  for (const path of others) for (const folder of foldersOf(path)) if (!holding.has(key(folder))) holding.set(key(folder), path)
+
+  const blocked = new Set()
+  // Inside a folder listed as one entry: these have to be asked for by name
+  const unsure = []
+  for (const path of added) {
+    const above = foldersOf(path)
+    const conflict = files.get(key(path)) ?? holding.get(key(path)) ?? above.map(folder => files.get(key(folder))).find(Boolean)
+    if (conflict !== undefined) blocked.add(conflict)
+    else {
+      const at = above.findIndex(folder => folders.has(key(folder)))
+      if (at !== -1) unsure.push({ path, above: above.slice(at + 1) })
+    }
+  }
+  const ask = async paths => {
+    const found = []
+    for (let i = 0; i < paths.length; i += PATHS_PER_CALL) {
+      const prefix = ignoreCase ? ':(literal,icase)' : ':(literal)'
+      found.push(...await every(run, repo, [...listing, '--', ...paths.slice(i, i + PATHS_PER_CALL).map(path => prefix + path)], env))
+    }
+    return found
+  }
+  for (const path of await ask(unsure.map(entry => entry.path))) blocked.add(path)
+  // A folder it needs is in the way only as a file
+  const needed = new Set(unsure.flatMap(entry => entry.above))
+  const names = new Set([...needed].map(key))
+  for (const path of await ask([...needed])) if (names.has(key(path))) blocked.add(path)
+  return [...blocked]
+}
+
 /**
  * Takes the working tree from tree `from` to tree `to`, and gives what moved. `from` has to
  * be the tree `treeOf` just gave: Time Machine's index then matches the working tree, and a
@@ -208,13 +271,7 @@ export async function move (run, repo, from, to) {
   // The check needs every one of them: its own listing, never the summary `changes` may cut
   const added = await every(run, repo, ['diff', '--name-only', '--diff-filter=A', '--no-renames', '-z', from, to])
   if (added.length > 0) {
-    // Which of them the .gitignore matches, in one process (exit 1: none does)…
-    const ignored = await every(run, repo, ['check-ignore', '-z', '--stdin'], { stdin: added.join('\0') + '\0', okCodes: [0, 1] })
-    // …and of those, which are on disk: the ones the move would write over
-    const blocked = []
-    for (let i = 0; i < ignored.length; i += PATHS_PER_CALL) {
-      blocked.push(...await every(run, repo, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...ignored.slice(i, i + PATHS_PER_CALL).map(path => `:(literal)${path}`)]))
-    }
+    const blocked = await inTheWay(run, repo, added)
     if (blocked.length > 0) throw new MoveBlocked(blocked)
   }
   const moved = await changes(run, repo, from, to)
@@ -223,18 +280,19 @@ export async function move (run, repo, from, to) {
 }
 
 export async function pin (run, repo, ref, commit) {
-  await git(run, ['update-ref', ref, commit], { cwd: repo.top })
+  await git(run, ['update-ref', '--no-deref', ref, commit], { cwd: repo.top })
 }
 
 /** Drops a snapshot's ref; its commit goes with git's next gc. */
 export async function drop (run, repo, ref) {
-  await run(['git', 'update-ref', '-d', ref], { cwd: repo.top })
+  await run(['git', 'update-ref', '--no-deref', '-d', ref], { cwd: repo.top })
 }
 
 /** Drops every snapshot older than `maxAgeMs`, in one process however many; gives how many went. */
 export async function prune (run, repo, now, maxAgeMs) {
-  const list = await git(run, ['for-each-ref', '--format=%(refname) %(committerdate:unix)', REF_ROOT], { cwd: repo.top })
-  const old = list.split('\n').filter(Boolean).map(line => line.split(' ')).filter(([, seconds]) => now - Number(seconds) * 1000 > maxAgeMs)
-  if (old.length > 0) await git(run, ['update-ref', '--stdin'], { cwd: repo.top, stdin: old.map(([ref]) => `delete ${ref}\n`).join('') })
+  const list = await git(run, ['for-each-ref', '--format=%(refname) %(objectname) %(committerdate:unix) %(symref)', REF_ROOT], { cwd: repo.top })
+  const old = list.split('\n').map(line => line.split(' ')).filter(([, , seconds, target]) => !target && seconds && now - Number(seconds) * 1000 > maxAgeMs)
+  // Another session may have replaced a ref since the listing. Only delete the commit we saw.
+  if (old.length > 0) await git(run, ['update-ref', '--no-deref', '--stdin'], { cwd: repo.top, stdin: old.map(([ref, oid]) => `delete ${ref} ${oid}\n`).join('') })
   return old.length
 }

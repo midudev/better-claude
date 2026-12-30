@@ -1,7 +1,7 @@
 // Local, instant understanding of natural-language queue commands.
 // Used to decide when Haiku is worth calling and as the fallback when it is not available.
 import { shorten } from '../ui/format.js'
-import { bestMatch, keywords, normalize, wordSimilarity } from './text.js'
+import { bestMatch, normalize, sharesKeyword } from './text.js'
 
 const REMOVE_RE = /^\s*(?:remove|delete|drop|cancel|discard|forget(?:\s+about)?|skip|scrap|rm|del|don'?t\s+do|no\s+hagas|quita(?:r|me)?|elimina(?:r)?|borra(?:r)?|cancela(?:r)?|olv[ií]da(?:te)?(?:\s+de)?|descarta(?:r)?|saca(?:r|me)?)\s+(.+)$/iu
 const MOVE_RE = /^\s*(?:move|mueve|put|pon|prioriti[sz]e|prioriza|bump|send|manda)\s+(.+?)\s+(?:to\s+(?:the\s+)?|al\s+|a\s+la\s+|a\s+|hasta\s+(?:el\s+|la\s+|arriba|abajo)?)?(first|top|front|start|beginning|next|primer[oa]|principio|inicio|arriba|last|end|bottom|final|[uú]ltim[oa]|abajo|fondo)\s*$/iu
@@ -45,10 +45,7 @@ export const defaultOps = (command, text) => [{
 export const looksLikeManagement = (text) => MANAGEMENT_RE.test(text)
 
 /** Shares at least one meaningful word with a queued task. */
-export function mentionsQueuedTask (text, items) {
-  const words = keywords(text)
-  return items.some(item => keywords(item.text).some(other => words.some(word => wordSimilarity(word, other) >= 0.8)))
-}
+export const mentionsQueuedTask = (text, items) => items.some(item => sharesKeyword(text, item.text))
 
 /**
  * A removal aimed at a task that already left the queue ("remove the tests" once the tests

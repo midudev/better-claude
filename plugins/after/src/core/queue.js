@@ -41,9 +41,13 @@ export function normalizeState (raw, defaults = {}) {
   const state = { ...base, ...raw }
   state.items = Array.isArray(raw.items) ? raw.items.filter(isItem) : []
   state.done = Array.isArray(raw.done) ? raw.done.filter(isItem) : []
-  state.undo = Array.isArray(raw.undo) ? raw.undo : []
+  const finished = new Set(state.done.map(item => item.id))
+  state.undo = Array.isArray(raw.undo) ? raw.undo
+    .filter(snapshot => Array.isArray(snapshot?.items))
+    .slice(0, UNDO_LIMIT)
+    .map(snapshot => ({ paused: Boolean(snapshot.paused), items: snapshot.items.filter(item => isItem(item) && !finished.has(item.id)) })) : []
   state.running = isItem(raw.running) ? raw.running : null
-  const maxId = [...state.items, ...state.done, state.running].filter(Boolean)
+  const maxId = [...state.items, ...state.done, state.running, ...state.undo.flatMap(snapshot => snapshot.items)].filter(Boolean)
     .reduce((max, item) => Math.max(max, item.id), 0)
   state.nextId = Math.max(Number(raw.nextId) || 1, maxId + 1)
   return state
@@ -141,7 +145,10 @@ export function markIdle (state, { now = Date.now(), status = 'done' } = {}) {
     ...state,
     busy: false,
     running: null,
-    done: [finished, ...state.done].slice(0, DONE_LIMIT)
+    done: [finished, ...state.done].slice(0, DONE_LIMIT),
+    // Undo history can outlive the completed-task list. Retire this id from
+    // every snapshot now, while a task returned by giveBack is still undoable.
+    undo: state.undo.map(snapshot => ({ ...snapshot, items: snapshot.items.filter(item => item.id !== finished.id) }))
   }
 }
 

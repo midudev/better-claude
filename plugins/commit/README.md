@@ -17,18 +17,38 @@ A Claude Code command: `/commit` asks what to do, then splits your changes into 
 | **Commit only** | Commits on the current branch and stops there. |
 | **Commit on a new branch** | Creates a branch named after the changes (`feat/side-panel`), commits there and pushes it. |
 
-- Reads the branch, `git status` and `git diff HEAD` before Claude starts (the staged diff in a repo with no commits yet, where `HEAD` does not exist).
+- Lists the branch and individual files with `git status`. The diff includes one line of context and excludes `.env*` files and directories at any depth, even when tracked or staged. Git's external diff and text conversion helpers are disabled. In a repo with no commits yet it reads the staged diff.
+- The model still sees filenames, recent commit subjects and changes to other tracked or staged files. Keep secrets out of those inputs.
 - Never creates or switches branches unless you pick **Commit on a new branch**.
-- Stages only each group's files (unstaging with `git reset` first if other files are already staged), never `.env*` or secrets, and commits as `type(scope): summary`: in the configured language (English by default), imperative, under 72 characters, with a body only when the why is not obvious.
-- Never adds `Co-Authored-By`, Claude Code session links (`Claude-Session`) or any Claude or Anthropic attribution.
+- Stages only each group's files (unstaging with `git reset` first if other files are already staged), never `.env*` or secrets.
+- Commit messages normally use `type(scope): summary` in the configured language (English by default). The scope is optional. Headers use the imperative and stay under 72 characters, with a body only when the reason is unclear. Performance improvements use `perf` and CI changes use `ci`.
+- A revert uses `revert: <original header>` and the body `This reverts commit <full hash>.` The command reads the full hashes and subjects of the last ten commits. For an older commit, provide its full hash and header.
+- Keeps `Co-Authored-By`, Claude Code session links (`Claude-Session`) and any other Claude or Anthropic attribution out of the commits, unless you turn that off (see [Options](#options)).
 - Pushes with `git push -u origin HEAD`. With no remote, or a failed push, it reports the error and stops.
-- Runs `git` and asks its one question, nothing else (`allowed-tools: Bash(git *), AskUserQuestion`). Where it cannot ask, as in `claude -p "/commit"`, it commits and pushes.
+- The command pre-approves reading the status, diff and log, staging literal filenames with `git --literal-pathspecs add --`, a plain `git reset`, `git commit -m`, `git switch -c` and `git push -u origin HEAD`. Where it cannot ask, as in `claude -p "/commit"`, it commits and pushes.
 
 ## Install
 
 ```text
 /plugin marketplace add midudev/better-claude
 /plugin install commit@better-claude
+```
+
+## Options
+
+Claude Code shows them once, when you install the plugin, and keeps them in your settings: `/commit` never asks about them. Change them later in `/config`, or under `pluginConfigs` in `settings.json`.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `language` | `English` | Language of the commit messages. `repo` follows the one the recent commits use. |
+| `removeAttribution` | `true` | Keeps Claude's attribution out of the commits. `false` adds the one Claude Code is set to add (its `attribution` setting, `Co-Authored-By` by default), unless your `CLAUDE.md` forbids it. |
+
+```json
+{
+  "pluginConfigs": {
+    "commit@better-claude": { "options": { "removeAttribution": false } }
+  }
+}
 ```
 
 ## How it works
@@ -38,6 +58,7 @@ One command file ([`commands/commit.md`](commands/commit.md)): its frontmatter p
 ## Development
 
 ```bash
+bun test ./test           # Git fixtures, from this folder
 claude plugin validate .   # from this folder
 claude --plugin-dir .      # try it from source
 ```

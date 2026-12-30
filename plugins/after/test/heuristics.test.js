@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { looksLikeManagement, needsSmart, removalOfStartedTask, resolveHeuristically } from '../src/smart/heuristics.js'
 
 const items = (...texts) => texts.map((text, i) => ({ id: i + 10, text }))

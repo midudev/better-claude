@@ -140,15 +140,15 @@ Everything under `src/` is plain, dependency-free JavaScript with no Node APIs, 
 Run these from the repository root (the scripts in its `package.json` point into `plugins/after/`):
 
 ```bash
-npm run test:node                # unit tests for src/ (node --test, no dependencies)
-npm run test:mod                 # the mod against the engine: claude plugin test .
-npm run validate                 # claude plugin validate .
-npm run typecheck                # tsc against the types Claude Code lays in .claude-plugin/types
+bun test plugins/after/test/          # unit tests for src/
+claude plugin test ./plugins/after    # the mod against the engine
+claude plugin validate ./plugins/after
+bun check -p plugins/after            # check just this mod
 claude --plugin-dir ./plugins/after   # try it from source; edits hot-reload
-npm run eval                     # the real model against the plain-language cases (costs a few cents)
+bun run eval                          # the real model against the plain-language cases (costs a few cents)
 ```
 
-`.claude-plugin/types/` is written by Claude Code the first time it loads the mod from this folder (`claude --plugin-dir .`), which `npm run typecheck` needs.
+The first time you load After from source, Claude Code writes the declarations needed by `bun check -p plugins/after` into `plugins/after/.claude-plugin/types/`.
 
 ## License
 

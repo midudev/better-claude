@@ -1,0 +1,3 @@
+[test]
+# Claude Code provides the virtual modules imported by hook tests.
+pathIgnorePatterns = ["plugins/*/hooks/**"]

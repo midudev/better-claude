@@ -4,8 +4,10 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { languageOf } from './register'
+import { WINDOWS } from './speaker'
 import { finalQuestion, guessLanguage, parseNarration, plain, withQuestion } from './text'
 
+const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const USAGE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
 type Spoken = { argv: string[]; env: Record<string, string>; isEnded: boolean }
@@ -18,7 +20,7 @@ type World = {
   table?: string
   processErrors?: string[]
   unknownVoices?: string[]
-  speaker?: 'speaks' | 'talks on' | 'fails'
+  speaker?: 'speaks' | 'talks on' | 'fails' | 'falls back'
   /** How many narrations of other windows the speaker says wait their turn behind it. */
   waiting?: number
   hasEngineVoice?: boolean
@@ -45,7 +47,9 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
   const systems: string[] = []
   const efforts: unknown[] = []
   const toasts: string[] = []
+  const logs: string[] = []
   const commandHints: string[] = []
+  const runs: string[][] = []
   let heard: () => void = () => undefined
   // Resolves when the next thing is said, by a program or by the engine.
   const nextSpeech = () => new Promise<void>(resolve => { heard = resolve })
@@ -66,13 +70,16 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
   on('ui.render', ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     if ('hint' in e.props) return <Text>{e.props.hint}</Text>
-    return e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
+    return 'modes' in e.props && e.props.modes.length > 0 ? <Box key="engine" /> : ({ type: 'engine', ref: 0 } as const)
   })
   on('ui.toast', ($, e) => {
     toasts.push(e.text)
     return { value: undefined }
   })
-  on('ui.log', () => ({ value: undefined }))
+  on('ui.log', ($, e) => {
+    logs.push(e.text)
+    return { value: undefined }
+  })
   on('tool.call', () => ({ result: 'ok' }))
   on('model.complete', ($, e) => {
     prompts.push(e.prompt)
@@ -81,10 +88,11 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
     return { value: reply === null ? { isAnswered: false as const, reason: 'empty-reply' as const, usage: USAGE } : { isAnswered: true as const, text: reply, usage: USAGE } }
   })
   on('process.run', ($, e) => {
+    runs.push([...e.argv])
     let stdout = ''
     if (e.argv[0] === 'uname') stdout = `${system}\n`
     else if (e.argv[0] === 'sh') stdout = tools
-    else if (['osascript', 'powershell', 'powershell.exe'].includes(e.argv[0]!)) stdout = voices
+    else if (['osascript', POWERSHELL, 'powershell.exe'].includes(e.argv[0]!)) stdout = voices
     else if (e.argv.includes('-L') || e.argv.includes('--voices')) stdout = table
     const error = processErrors.find(program => e.argv[0] === program)
     return { value: { exitCode: error ? 1 : 0, stdout, stderr: error ? 'unavailable' : '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -98,6 +106,11 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
         yield { stream: 'stdout' as const, text: 'error: no voice\n' }
         return { value: { code: 1, signal: null } }
       }
+      if (speaker === 'falls back') {
+        yield { stream: 'stdout' as const, text: 'voice my-voice\nfallback my-voice\nvoice Luisa\n' }
+        heard()
+        return { value: { code: 0, signal: null } }
+      }
       const wanted = e.env?.NARRATOR_VOICE ?? ''
       yield { stream: 'stdout' as const, text: `pid 42\n${unknownVoices.includes(wanted) ? `no voice ${wanted}\n` : ''}voice Luisa\n${waiting > 0 ? `waiting ${waiting}\n` : ''}` }
       heard()
@@ -110,17 +123,25 @@ function world (on: On, { system = 'Darwin', env = {}, reply = 'es\nHe añadido 
       run.isEnded = true
     }
   })
-  on('audio.speak', ($, e) => {
+  let engineSignal: AbortSignal | undefined
+  on('audio.speak', async ($, e, next) => {
+    engineSignal = next.signal
     heard()
     if (!hasEngineVoice) throw new Error('no synthesizer')
     said.push({ text: e.text, voice: e.voice })
+    if (speaker === 'fails') {
+      await new Promise<void>((resolve, reject) => {
+        next.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+        void clock.sleep(1000).then(resolve)
+      })
+    }
     return { value: { via: 'system' as const } }
   })
   // Lets the work after a speech settle: a toast, a log.
   const settled = async () => {
     for (let i = 0; i < 20; i++) await clock.advance(0)
   }
-  return { clock, store: kept, spoken, said, prompts, systems, efforts, toasts, commandHints, nextSpeech, settled, setRecap: (text: string) => { currentRecap = text } }
+  return { clock, store: kept, spoken, said, prompts, systems, efforts, toasts, logs, commandHints, runs, nextSpeech, settled, get engineSignal () { return engineSignal }, setRecap: (text: string) => { currentRecap = text } }
 }
 
 /** An answer too long to be read as it is: the narrator has a model write what to say. */
@@ -256,7 +277,7 @@ test('/narrator test previews a named Windows voice', async ($, on) => {
   await startSession($)
   const result = await narrator($, 'test Microsoft Helena')
   expect(result.text).toBe('Narrator: previewed Microsoft Helena.')
-  expect(w.spoken[0]!.argv[0]).toBe('powershell')
+  expect(w.spoken[0]!.argv[0]).toBe(POWERSHELL)
   expect(w.spoken[0]!.env.NARRATOR_VOICE).toBe('Microsoft Helena')
 })
 
@@ -522,14 +543,42 @@ test('a speak command runs on Linux too', { options: { command: 'my-voice' } }, 
   expect(behindLine(w.spoken[0]!).slice(4)).toEqual(['sh', '-c', 'exec my-voice "$1"', 'narrator-command', 'He añadido el narrador y los tests pasan.'])
 })
 
-test('on Windows a speak command is left aside: the system voice speaks', { options: { command: 'my-voice' } }, async ($, on) => {
+test('on Windows a speak command runs through PowerShell with the narration and its settings', { options: { command: 'my-voice --quiet' } }, async ($, on) => {
   const w = world(on, { system: 'Windows_NT', env: { OS: 'Windows_NT' }, store: { enabled: true } })
   await startSession($)
   const speech = w.nextSpeech()
   await turn($)
   await speech
-  expect(w.spoken[0]!.argv[0]).toBe('powershell')
-  expect(w.spoken[0]!.env.NARRATOR_SPEAKER).toBeUndefined()
+  expect(w.spoken[0]!.argv[0]).toBe(POWERSHELL)
+  expect(w.spoken[0]!.env).toMatchObject({
+    NARRATOR_SPEAKER: 'my-voice --quiet',
+    NARRATOR_TEXT: 'He añadido el narrador y los tests pasan.',
+    NARRATOR_LANG: 'es',
+    NARRATOR_VOICE: '',
+    NARRATOR_SPEED: '1.3',
+    NARRATOR_TICKET: '0000000000000'
+  })
+})
+
+test('when a Windows speak command fails, the system fallback is the voice that finished', { options: { command: 'my-voice' } }, async ($, on) => {
+  const w = world(on, { env: { OS: 'Windows_NT' }, speaker: 'falls back' })
+  await startSession($)
+  const result = await narrator($, 'test')
+  expect(result.text).toBe('Narrator: previewed Luisa.')
+  expect(w.spoken[0]!.env.NARRATOR_SPEAKER).toBe('my-voice')
+  expect(w.logs).toContain('narrator: my-voice failed; spoke with Luisa')
+})
+
+test('stopping a Windows speak command kills its whole process tree', { options: { command: 'my-voice' } }, async ($, on) => {
+  const w = world(on, { env: { OS: 'Windows_NT' }, speaker: 'talks on' })
+  await startSession($)
+  const speech = w.nextSpeech()
+  const preview = narrator($, 'test')
+  await speech
+  await $.prompt.submit({ text: 'stop it', wait: false, origin: { kind: 'composer' } })
+  await w.clock.advance(100)
+  expect((await preview).text).toBe('Narrator: preview stopped.')
+  expect(w.runs).toContainEqual(['C:\\Windows\\System32\\taskkill.exe', '/PID', '42', '/T', '/F'])
 })
 
 test('with no language set, the switch shows none and the narrator follows the request', async ($, on) => {
@@ -641,7 +690,8 @@ test("a subagent's turn and an interrupted turn are not narrated", async ($, on)
 
 test('a session nobody is at (claude -p) is not narrated: no model call, no speaker', async ($, on) => {
   const w = world(on, { store: { enabled: true } })
-  await $.session.start({ cwd: '/project', surface: 'terminal', isInteractive: false })
+  on('session.surfaces', () => ({ value: [] }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
   await turn($)
   await turn($, { answer: 'ok' })
   await recap($)
@@ -649,6 +699,20 @@ test('a session nobody is at (claude -p) is not narrated: no model call, no spea
   expect(w.prompts).toHaveLength(0)
   expect(w.spoken).toHaveLength(0)
   expect(w.said).toHaveLength(0)
+})
+
+test('in the desktop app, whose sessions start as not interactive, the answer is narrated', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  // The app attaches once the session has started.
+  let surfaces: 'desktop'[] = []
+  on('session.surfaces', () => ({ value: surfaces }))
+  await $.session.start({ cwd: '/project', surface: null, isInteractive: false })
+  surfaces = ['desktop']
+  const speech = w.nextSpeech()
+  await turn($)
+  await speech
+  expect(w.prompts).toHaveLength(1)
+  expect(w.spoken).toHaveLength(1)
 })
 
 test('a new prompt silences the narration on its way', async ($, on) => {
@@ -762,13 +826,14 @@ test('without a narration from the model, the answer itself is read, as plain te
   expect(w.spoken[0]!.env.NARRATOR_LANG).toBe('es')
 })
 
-test('Windows speaks through PowerShell', async ($, on) => {
-  const w = world(on, { store: { enabled: true }, env: { OS: 'Windows_NT' } })
+test('Windows uses the system PowerShell and only the configured speak command', async ($, on) => {
+  const w = world(on, { store: { enabled: true }, env: { OS: 'Windows_NT', SystemRoot: 'D:\\Windows\\' } })
   await startSession($)
   const speech = w.nextSpeech()
   await turn($)
   await speech
-  expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['powershell', '-NoProfile'])
+  expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile'])
+  expect(w.spoken[0]!.env.NARRATOR_SPEAKER).toBe('')
   expect(w.spoken[0]!.env.NARRATOR_LANG).toBe('es')
   expect(w.spoken[0]!.env.NARRATOR_TICKET).toBe('0000000000000')
 })
@@ -791,7 +856,8 @@ test('Linux speaks with speech-dispatcher in the language Haiku names', async ($
   await speech
   expect(w.spoken[0]!.argv.slice(0, 2)).toEqual(['sh', '-c'])
   expect(w.spoken[0]!.argv.slice(7)).toEqual(['narrator', 'spd-say', '-w', '-l', 'es', '-r', '18', '--', 'He añadido el narrador y los tests pasan.'])
-  expect(w.spoken[0]!.env.NARRATOR_STOP).toBe('spd-say -S')
+  expect(behindLine(w.spoken[0]!)[2]).toContain('spd-say -S')
+  expect(behindLine(w.spoken[0]!)[2]).not.toContain('$NARRATOR_STOP')
 })
 
 test('at speed 1 speech-dispatcher keeps the rate it is set up with', { options: { speed: 1 } }, async ($, on) => {
@@ -812,13 +878,32 @@ test('a language the synthesizer has no voice for is read in English', async ($,
   expect(w.spoken[0]!.argv.slice(7)).toEqual(['narrator', 'espeak-ng', '-v', 'en', '-s', '228', '--', 'He añadido el narrador y los tests pasan.'])
 })
 
-test('where no speaker works, the engine speaks; where it cannot either, a toast says what to install', async ($, on) => {
+test('a click cuts off the engine voice without disabling narration or warning about a missing voice', async ($, on) => {
+  const w = world(on, { store: { enabled: true }, speaker: 'fails' })
+  await startSession($)
+  const ui = await footer($)
+  const speech = w.nextSpeech()
+  await turn($)
+  await speech
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏹︎ narrating')
+  await ui.press({ key: 'narrator' })
+  await w.settled()
+  expect(w.engineSignal?.aborted).toBe(true)
+  expect(w.store.enabled).toBe(true)
+  expect(w.toasts).toEqual([])
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
+})
+
+test('where no speaker works, the engine speaks and the switch resets when it finishes', async ($, on) => {
   const w = world(on, { store: { enabled: true }, speaker: 'fails' })
   await startSession($)
   const speech = w.nextSpeech()
   await turn($)
   await speech
   expect(w.said).toEqual([{ text: 'He añadido el narrador y los tests pasan.', voice: undefined }])
+  await w.clock.advance(1000)
+  await w.settled()
+  expect((await (await footer($)).find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
   expect(w.toasts).toEqual([])
 })
 
@@ -863,6 +948,13 @@ test('the language line is never read out, whatever shape the model gives it', (
   expect(parseNarration('en').text).toBe('')
   expect(plain('## Done\n- one\n- two [link](https://x.dev)\n```ts\ncode\n```\nend')).toBe('Done one two link end')
   expect(guessLanguage('ok')).toBe('')
+})
+
+test('tilde fences skip code until a matching fence or the end of the answer', () => {
+  expect(plain('Before\n~~~ts\nconst x = 1\n~~~\nAfter')).toBe('Before After')
+  expect(plain('Before\n~~~~\n```\n~~~\nstill code\n~~~~\nAfter')).toBe('Before After')
+  expect(plain('Before\n~~~ts\nconst x = 1')).toBe('Before')
+  expect(plain('```inline``` after\n> ```ts\n> code\n> ```\nend')).toBe('after end')
 })
 
 test('a path is said by its name and a hash is left out; a date, a version or and/or stay', () => {
@@ -1001,6 +1093,22 @@ test('/recap silences a narration that was still speaking', async ($, on) => {
   expect(w.spoken[0]!.isEnded).toBe(true)
 })
 
+test('switching conversations forgets the previous request, answer and narration', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  await startSession($)
+  const speech = w.nextSpeech()
+  await turn($, { prompt: 'previous conversation' })
+  await speech
+  await w.settled()
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  expect((await narrator($, 'again')).text).toBe('Narrator: nothing said yet.')
+  expect((await narrator($, 'read')).text).toBe('Narrator: no answer to read yet.')
+  await turn($, { prompt: '' })
+  await w.settled()
+  expect(w.prompts.at(-1)).not.toContain('previous conversation')
+  expect(w.spoken).toHaveLength(2)
+})
+
 test('/narrator again says the last narration again, with no model call', async ($, on) => {
   const w = world(on, { store: { enabled: true } })
   await startSession($)
@@ -1060,4 +1168,43 @@ test('a new prompt cuts /narrator read short', async ($, on) => {
   await $.prompt.submit({ text: 'next task', wait: false, origin: { kind: 'composer' } })
   await w.clock.advance(100)
   expect(w.spoken[0]!.isEnded).toBe(true)
+})
+
+test('the Windows speaker never interpolates narration into command source', () => {
+  expect(WINDOWS).not.toContain('$quotedText')
+  expect(WINDOWS).toContain("' $env:NARRATOR_ARGUMENT'")
+  expect(WINDOWS).toContain('$text.Replace([char]34, [char]0x201D)')
+  expect(WINDOWS).not.toContain("*> $null; $worked = $?")
+  expect(WINDOWS).toContain('Get-Command -Name $program')
+  expect(WINDOWS).toContain('$resolved.Path')
+  expect(WINDOWS).toContain("@('.cmd', '.bat')")
+  expect(WINDOWS).toContain("@('cmd', 'cmd.exe')")
+  expect(WINDOWS).toContain("'while (Get-Process -Id ' + $parentPid")
+  expect(WINDOWS).toContain("' /T /F *> $null'")
+})
+
+test('after a /clear, whose conversation holds no value, the switch still reads on and a click turns it off', async ($, on) => {
+  const w = world(on, { store: { enabled: true } })
+  let isCleared = false
+  on('state.get', { plugin: 'narrator', key: 'isEnabled' }, async ($, e, next) => {
+    const answer = await next(e)
+    return isCleared && answer.value !== undefined ? { value: { ...answer.value, value: undefined } } : answer
+  })
+  on('state.set', { plugin: 'narrator', key: 'isEnabled' }, ($, e, next) => {
+    isCleared = false
+    return next(e)
+  })
+  await startSession($)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  isCleared = true
+  const ui = await footer($)
+  expect((await ui.find({ key: 'narrator' }))?.text).toBe('⏵ narrator on')
+  await ui.press({ key: 'narrator' })
+  expect(w.store.enabled).toBe(false)
+})
+
+test('a long word with no slash is read at once', () => {
+  const start = performance.now()
+  expect(plain('a'.repeat(100_000))).toHaveLength(100_000)
+  expect(performance.now() - start).toBeLessThan(1000)
 })

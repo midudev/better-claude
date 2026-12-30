@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'bun:test'
 import { RESPONSE_SCHEMA, SYSTEM, SYSTEM_PROMPT, buildUserMessage, parseReply, parseResponse } from '../src/smart/protocol.js'
 
 const items = [{ id: 7, text: 'add tests' }, { id: 9, text: 'update\nthe README' }]
@@ -62,6 +62,8 @@ describe('protocol', () => {
       { ops: [{ op: 'remove', target: 3 }] },
       { ops: [{ op: 'add', text: '  ' }] },
       { ops: [{ op: 'add', text: 'x', position: 'after', anchor: 0 }] },
+      { ops: [{ op: 'add', text: 'x', position: 'elsewhere', anchor: 1 }] },
+      { ops: Array.from({ length: 11 }, () => ({ op: 'add', text: 'x' })) },
       { ops: [{ op: 'move', target: 1 }] },
       { ops: [{ op: 'move', target: 1, position: 'after', anchor: 1 }] },
       { ops: [{ op: 'edit', target: 1 }] },

@@ -12,6 +12,8 @@ export function createModelResolver (complete) {
     const reply = await complete({ system: SYSTEM, prompt: buildUserMessage({ command, text, items, started }) })
     const response = parseReply(reply)
     const ops = parseResponse(response, items)
+    // Queued tasks are submitted as the user. Never accept invented task text.
+    if (ops?.some(op => (op.type === 'add' || op.type === 'edit') && !text.includes(op.text))) return null
     return ops ? { ops, note: typeof response.note === 'string' ? response.note.trim() : '' } : null
   }
 }
