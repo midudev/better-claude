@@ -974,9 +974,9 @@ export const register: Register = (on, options) => {
         {below}
         {inBand !== undefined && card(ui, await read($, pictures), inBand, bounds)}
         {ids.length > 0 && (
-          <Box flexDirection="row" columnGap={1}>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
             {ids.map(id => <Client key={`chip:${id}`} module="./chip.tsx" props={{ label: `[Image #${id}]` }} />)}
-            <Text dimColor>hover to preview · click to open</Text>
+            <Text dimColor wrap="truncate-end">hover to preview · click to open</Text>
           </Box>
         )}
       </Box>
