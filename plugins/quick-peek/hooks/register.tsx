@@ -11,6 +11,8 @@ type Engine = EngineInterface
 type Ui = Elements['terminal']
 type Message = Extract<EventOf['ui.render'], { component: 'AssistantMessage', surface: 'terminal' }>
 type Platform = 'macos' | 'linux' | 'windows' | 'other'
+/** A window: `canCopy`, it has the Copy button, so the pointer may go to it; `isUnder`, the pointer is on it. */
+type Opening = { path: string; line: number | undefined; isOpen: boolean; canCopy: boolean; isUnder: boolean }
 
 /** A path a reply names that leads somewhere: where it lands, what is there, and the line it names. */
 type Target = { path: string; stat: FsStat; line?: number }
@@ -43,6 +45,10 @@ const WINDOW_HINT = { macos: 'click: show in Finder · ⌥ click: open', windows
 const OPEN_MS = 150
 const LEAVE_MS = 200
 const FAILURES = 3
+// How long one with the Copy button stays once the pointer left its path: the time to go from the path to the window.
+const REACH_MS = 600
+// The pictures the window copies: the formats macOS reads as a bitmap (an SVG is none).
+const PICTURE = /\.(png|jpe?g|gif|webp|heic|heif|tiff?|bmp)$/i
 // The largest file of code or text read for its lines, and the lines the window shows.
 const CODE_BYTES = 1024 * 1024
 const WINDOW_LINES = 20
@@ -66,7 +72,7 @@ let windowsRoot: Promise<string> | undefined
 // compiled window is.
 let windowing: 'macos' | 'windows' | undefined
 let hovered: { path: string; line: number | undefined; target: string } | undefined
-let window: { path: string; line: number | undefined; isOpen: boolean } | undefined
+let window: Opening | undefined
 let failures = 0
 // How many times the pointer left a path: only the last leave may close the window.
 let leaves = 0
@@ -415,7 +421,7 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
   closeWindow()
   const system = windowing
   if (!system) return
-  const opening = { path, line, isOpen: true }
+  const opening: Opening = { path, line, isOpen: true, canCopy: false, isUnder: false }
   window = opening
   // Only once the pointer rests on the path: one program, not one for each path it crosses.
   await $.clock.sleep(OPEN_MS)
@@ -429,6 +435,9 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
   if (!opening.isOpen) return
   env.QUICK_PEEK_CODE = code || ''
   env.QUICK_PEEK_DRY = ''
+  // A screenshot is most often wanted in a chat, a ticket or a prompt: copied here, it needs no other app.
+  opening.canCopy = system === 'macos' && stat?.kind === 'file' && PICTURE.test(path)
+  if (system === 'macos') env.QUICK_PEEK_COPY = opening.canCopy ? '1' : ''
   let argv = ['osascript', '-l', 'JavaScript', '-e', MACOS]
   let isDirect = false
   if (system === 'windows') {
@@ -472,7 +481,7 @@ async function openWindow ($: Engine, path: string, line: number | undefined) {
 }
 
 /** Runs the window's program till it ends or `opening` closes: whether it showed a window, and what it said. */
-async function show ($: Engine, opening: { isOpen: boolean }, argv: string[], env: Record<string, string>) {
+async function show ($: Engine, opening: Opening, argv: string[], env: Record<string, string>) {
   let isShown = false
   let said = ''
   let building = Boolean(env.QUICK_PEEK_TYPES && env.QUICK_PEEK_ASSEMBLY)
@@ -488,6 +497,12 @@ async function show ($: Engine, opening: { isOpen: boolean }, argv: string[], en
       }
       if (!isShown && /^shown$/m.test(said)) isShown = true
       if (!opening.isOpen) break
+      // The last tick says whether the pointer is on the window; off it, and off the path, it closes.
+      const tick = opening.canCopy && /(?:^|\n)(in|\.)\r?\n$/.exec(text)?.[1]
+      if (!tick) continue
+      const wasUnder = opening.isUnder
+      opening.isUnder = tick === 'in'
+      if (wasUnder && !opening.isUnder && !isOn(opening.path, opening.line)) void closeSoon($, opening)
     }
   } catch (error) {
     said += error instanceof Error ? error.message : String(error)
@@ -554,12 +569,15 @@ function over ($: Engine, path: string, line: number | undefined, target: string
 async function off ($: Engine, target: string) {
   if (hovered?.target !== target) return
   hovered = undefined
-  const closing = window
-  if (!closing) return
+  if (window) await closeSoon($, window)
+}
+
+/** Closes `closing` a moment later, unless the pointer is by then on its path or, with the Copy button, on it. */
+async function closeSoon ($: Engine, closing: Opening) {
   const leave = ++leaves
-  await $.clock.sleep(LEAVE_MS)
+  await $.clock.sleep(closing.canCopy ? REACH_MS : LEAVE_MS)
   // A later leave decides: the pointer came back and left again, and may come back in its time.
-  if (leave !== leaves || isOn(closing.path, closing.line)) return
+  if (leave !== leaves || closing.isUnder || isOn(closing.path, closing.line)) return
   closing.isOpen = false
   if (window === closing) window = undefined
 }
@@ -585,7 +603,8 @@ export const register: Register = (on, options) => {
 
   // Typing or sending a prompt closes a preview: what is under the pointer may move.
   on('prompt.edit', ($, e, next) => {
-    if (hovered) {
+    // The pointer may be on the window, off its path: nothing is hovered, and the window is open.
+    if (hovered || window) {
       hovered = undefined
       closeWindow()
     }
