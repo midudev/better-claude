@@ -31,10 +31,12 @@ export const tokenize = (text) => normalize(text).split(' ').filter(Boolean)
 
 export const keywords = (text) => tokenize(text).filter(word => word.length > 1 && !STOPWORDS.has(word))
 
+const MIN_STEM = 3
+
 /** Very small suffix stripper; good enough to match "adding"/"add" or "tests"/"test". */
 export function stem (word) {
   for (const [suffix, replacement] of SUFFIXES) {
-    if (word.length - suffix.length >= 3 && word.endsWith(suffix)) {
+    if (word.length - suffix.length >= MIN_STEM && word.endsWith(suffix)) {
       return word.slice(0, -suffix.length) + replacement
     }
   }
@@ -56,7 +58,7 @@ export function wordSimilarity (a, b) {
   // One word (or its stem) is a prefix of the other: "read"/"readme", "añadir"/"añade"
   const isPrefix = (x, y) => {
     const shorter = Math.min(x.length, y.length)
-    return shorter >= 3 && commonPrefix(x, y) === shorter
+    return shorter >= MIN_STEM && commonPrefix(x, y) === shorter
   }
   if (isPrefix(a, b) || isPrefix(sa, sb)) return 0.8
   const prefix = commonPrefix(a, b)
@@ -78,37 +80,51 @@ function indexOf (text) {
   const known = indexes.get(text)
   if (known) return known
   const words = keywords(text)
-  const index = { words, whole: new Set(words), stems: new Set(), starts: new Set(), stemStarts: new Set(), alike: new Map() }
+  const index = { words, whole: new Set(words), starts: new Set(), variants: null }
+  // Every fuzzy match preserves the first three characters. Unrelated texts
+  // can skip building all the longer prefixes and stems.
   for (const word of index.whole) {
-    const root = stem(word)
-    for (let size = 3; size <= word.length; size++) index.starts.add(word.slice(0, size))
-    if (!index.stems.has(root)) for (let size = 3; size <= root.length; size++) index.stemStarts.add(root.slice(0, size))
-    index.stems.add(root)
-    if (word.length < ALIKE) continue
-    const start = word.slice(0, ALIKE)
-    if (index.alike.has(start)) index.alike.get(start).push(word)
-    else index.alike.set(start, [word])
+    if (word.length >= MIN_STEM) index.starts.add(word.slice(0, MIN_STEM))
   }
   if (indexes.size >= INDEXED_TEXTS) indexes.clear()
   indexes.set(text, index)
   return index
 }
 
+function variantsOf (index) {
+  const stems = new Set()
+  const stemStarts = new Set()
+  const alike = new Map()
+  for (const word of index.whole) {
+    const root = stem(word)
+    for (let size = MIN_STEM + 1; size <= word.length; size++) index.starts.add(word.slice(0, size))
+    if (!stems.has(root)) for (let size = MIN_STEM; size <= root.length; size++) stemStarts.add(root.slice(0, size))
+    stems.add(root)
+    if (word.length < ALIKE) continue
+    const start = word.slice(0, ALIKE)
+    if (alike.has(start)) alike.get(start).push(word)
+    else alike.set(start, [word])
+  }
+  return { stems, stemStarts, alike }
+}
+
 /** Whether `word` starts one of the words, or one of them starts it: three letters at least. */
 function sharesStart (word, words, starts) {
-  if (word.length < 3) return false
+  if (word.length < MIN_STEM) return false
   if (starts.has(word)) return true
-  for (let size = 3; size < word.length; size++) if (words.has(word.slice(0, size))) return true
+  for (let size = MIN_STEM; size < word.length; size++) if (words.has(word.slice(0, size))) return true
   return false
 }
 
 /** The highest `wordSimilarity` between `word` and the indexed ones. */
 function closest (word, index) {
   if (index.whole.has(word)) return 1
+  if (!index.starts.has(word.slice(0, MIN_STEM))) return 0
+  const variants = index.variants ??= variantsOf(index)
   const root = stem(word)
-  if (index.stems.has(root)) return 0.9
-  if (sharesStart(word, index.whole, index.starts) || sharesStart(root, index.stems, index.stemStarts)) return 0.8
-  const alike = index.alike.get(word.slice(0, ALIKE)) ?? []
+  if (variants.stems.has(root)) return 0.9
+  if (sharesStart(word, index.whole, index.starts) || sharesStart(root, variants.stems, variants.stemStarts)) return 0.8
+  const alike = variants.alike.get(word.slice(0, ALIKE)) ?? []
   return alike.some(other => wordSimilarity(word, other) > 0) ? 0.7 : 0
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'bun:test'
-import { bestMatch, keywords, normalize, rank, similarity, stem, wordSimilarity } from '../src/smart/text.js'
+import { bestMatch, keywords, normalize, rank, sharesKeyword, similarity, stem, wordSimilarity } from '../src/smart/text.js'
 
 const items = (...texts) => texts.map((text, i) => ({ id: i + 1, text }))
 
@@ -32,6 +32,20 @@ describe('text', () => {
     assert.ok(similarity('tests', 'add unit tests for the parser') > 0.7)
     assert.equal(similarity('the', 'add tests'), 0)
     assert.equal(rank('readme', items('add tests', 'update the README'))[0].item.id, 2)
+  })
+
+  test('the prefix index agrees with comparing every word, before and after fuzzy lookups', () => {
+    const target = 'go adding tests readme publicaciones actualizar abcdefg'
+    const scores = (a, b) => keywords(a).map(word =>
+      Math.max(...keywords(b).map(other => wordSimilarity(word, other)))
+    )
+    const average = values => values.reduce((sum, value) => sum + value, 0) / values.length
+    for (const query of ['ship now', 'go', 'add test', 'read', 'publicación', 'actualizando', 'abcdefh', 'go ship go', 'ship now']) {
+      const forward = scores(query, target)
+      const backward = scores(target, query)
+      assert.equal(similarity(query, target), 0.7 * average(forward) + 0.3 * average(backward))
+      assert.equal(sharesKeyword(query, target), forward.some(score => score >= 0.8))
+    }
   })
 
   test('bestMatch refuses weak or ambiguous matches', () => {
