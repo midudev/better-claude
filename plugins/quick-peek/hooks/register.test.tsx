@@ -8,6 +8,38 @@ import { blocks, inline, items, markerOf, widthOf, wrap } from './markdown'
 import { lineOf, nameOf, pathOfSpan, pathsIn, resolve } from './paths'
 import { WINDOWS, WINDOWS_BUILD, WINDOWS_TYPES, buildName, encodedCommand, explorer, powershell } from './window'
 
+// The test runner has timers. The plugin's types only describe its sandbox.
+declare function setTimeout (fn: () => void, ms: number): void
+
+// The window is a live stream. Waiting for the engine to go idle after each
+// heartbeat costs 500 ms. Yield one turn between due callbacks instead.
+function windowClock (on: On) {
+  let now = 0
+  const queue: { time: number; resume: () => void }[] = []
+  const sleep = (ms: number) => new Promise<void>(resume => {
+    queue.push({ time: now + ms, resume })
+    queue.sort((a, b) => a.time - b.time)
+  })
+  on('clock.now', () => ({ value: now }))
+  on('clock.sleep', async ($, e) => {
+    await sleep(e.ms)
+    return { value: undefined }
+  })
+  const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+  async function advance (ms: number) {
+    const target = now + ms
+    await settle()
+    while (queue.length && queue[0]!.time <= target) {
+      const next = queue.shift()!
+      now = next.time
+      next.resume()
+      await settle()
+    }
+    now = target
+  }
+  return { sleep, advance, settle }
+}
+
 const VIDEO = '/Users/ana/videos/borrador.mp4'
 const FOLDER = '/Users/ana/videos'
 const README = '/project/app/README.md'
@@ -28,7 +60,7 @@ const SCREEN = { columns: 60, rows: 40, isFullscreen: true }
  * window's program, and what the engine draws.
  */
 function world (on: On, { system = 'Darwin', env = {}, cwd = '/project/app', program = 'shows', isCompiled = false, existsMs = 0, refused = [] }: { system?: string; env?: Record<string, string>; cwd?: string; program?: 'shows' | 'fails' | 'crashes once' | 'exe blocked' | 'skips once' | 'split' | 'osascript fails'; isCompiled?: boolean; existsMs?: number; refused?: string[] } = {}) {
-  const clock = mock.clock(on, { now: 0 })
+  const clock = windowClock(on)
   mock.env(on, { HOME: '/Users/ana', ...env })
   const there: Record<string, 'file' | 'dir'> = { [VIDEO]: 'file', [FOLDER]: 'dir', [README]: 'file', [SOURCE]: 'file', [HIDDEN]: 'file', [PDF]: 'file', [NUMBERS]: 'file' }
   // The compiler saves the three bytes "abc". The store holds their SHA-256 separately.
